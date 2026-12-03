@@ -5988,6 +5988,32 @@
             "interval": 10,
             "description": "meta cache information"
         },
+        "cache_connection": {
+            "version": "0.0.1",
+            "client_type": "efc",
+            "task": "aliyun-alinas-efc-cli -s /var/run/efc/<uuid>.monitor.sock -r cache-connection -j",
+            "format": "json",
+            "key": "cache_connection_stat",
+            "rules": [
+                {
+                    "name": "outbound_total",
+                    "subkey": "client_connection",
+                    "type": "raw"
+                },
+                {
+                    "name": "outbound_ready",
+                    "subkey": "client_connection",
+                    "type": "raw"
+                },
+                {
+                    "name": "inbound_total",
+                    "subkey": "server_connection",
+                    "type": "raw"
+                }
+            ],
+            "interval": 10,
+            "description": "cluster metadata cache connection information"
+        },
         "cache_media": {
             "version": "0.0.1",
             "client_type": "efc",

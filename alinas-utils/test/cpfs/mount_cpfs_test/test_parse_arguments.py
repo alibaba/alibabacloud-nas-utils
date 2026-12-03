@@ -43,6 +43,26 @@ def test_parse_arguments_version(capsys):
     assert 'Version: %s' % mount_cpfs.VERSION in out
 
 
+def test_get_version_uses_timeout(mocker):
+    mocker.patch.object(mount_cpfs, 'VERSION', 'unknown')
+    run_mock = mocker.patch(
+        'cpfs_nfs_common.run_command_with_timeout', return_value=(0, b'1.2.3\n', b''))
+
+    assert mount_cpfs.get_version() == '1.2.3'
+    run_mock.assert_called_once_with(
+        "yum list --installed aliyun-alinas-utils | grep aliyun-alinas | awk '{ print $2 }'",
+        mount_cpfs.cpfs_nfs_common.VERSION_QUERY_TIMEOUT_SEC, shell=True)
+
+
+def test_get_version_timeout_keeps_unknown(mocker):
+    mocker.patch.object(mount_cpfs, 'VERSION', 'unknown')
+    mocker.patch(
+        'cpfs_nfs_common.run_command_with_timeout',
+        side_effect=mount_cpfs.cpfs_nfs_common.CommandTimeoutError('timed out'))
+
+    assert mount_cpfs.get_version() == 'unknown'
+
+
 def test_parse_arguments_no_fs_id(capsys):
     with pytest.raises(SystemExit) as ex:
         mount_cpfs.parse_arguments(['mount'])

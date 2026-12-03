@@ -25,6 +25,9 @@ except ImportError:
     sys.stderr.write("not found aliyun cpfs path: {}cpfs_nfs_commmon".format(PACKAGE_PATH))
     sys.exit(-1)
 
+CONFIG_FILE = '/etc/aliyun/cpfs/cpfs-utils.conf'
+CONFIG_SECTION = 'client-tool'
+
 IP_PATTERN = re.compile(r"^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$")
 
 
@@ -37,12 +40,17 @@ def get_main_ip(dns):
     if not os.path.exists(state_file):
         log_info('Mount point %s is not mounted' % dns)
         return None
-    config = json.load(open(state_file))
-    if 'nas_ip' not in config:
+    state = json.load(open(state_file))
+    if 'config_file' not in state:
         log_info('Mount point %s is not mounted' % dns)
         return None
+    config_file = state['config_file']
+    try:
+        primary_ip, _ = cpfs_nfs_common.get_haproxy_backends(config_file)
+    except (IOError, OSError, ValueError) as e:
+        log_error('Failed to read haproxy config {}: {}'.format(config_file, str(e)))
     log_info('Mount point %s is mounted' % dns)
-    return config['nas_ip']
+    return primary_ip
 
 
 def ping(dns):
@@ -73,6 +81,9 @@ def domain(dns):
 
 
 def main():
+    config = cpfs_nfs_common.read_config(CONFIG_FILE)
+    cpfs_nfs_common.configure_timeouts(config, CONFIG_SECTION)
+
     parser = argparse.ArgumentParser(description='alibaba cloud cpfs nfs client tool.')
     parser.add_argument('-d', '--domain', dest='domain', type=domain, required=True,
                         help='mount point domain name')

@@ -7,10 +7,7 @@
 # the License.
 #
 
-import watchdog
 import cpfs_nfs_common
-
-import pytest
 
 from mock import MagicMock
 
@@ -31,17 +28,20 @@ def test_start_proxy(mocker):
     mocker.patch('cpfs_nfs_common.is_pid_running', return_value=True)
 
     procs = []
-    pid = watchdog.start_proxy(procs, 'fs-deadbeef', 'stunnel')
+    pid = cpfs_nfs_common.start_proxy(procs, 'stunnel')
 
     assert PID == pid
     assert 1 == len(procs)
 
 
-def test_start_proxy_fails(mocker):
+def test_start_proxy_does_not_discard_process_on_probe_false_negative(mocker):
     _mock_popen(mocker)
-    mocker.patch('cpfs_nfs_common.is_pid_running', return_value=False)
+    running_mock = mocker.patch('cpfs_nfs_common.is_hp_running', return_value=False)
 
     procs = []
+    pid = cpfs_nfs_common.start_proxy(procs, 'stunnel')
 
-    with pytest.raises(RuntimeError):
-        watchdog.start_proxy(procs, 'fs-deadbeef', 'stunnel')
+    assert pid == PID
+    assert len(procs) == 1
+    assert procs[0].pid == PID
+    running_mock.assert_not_called()

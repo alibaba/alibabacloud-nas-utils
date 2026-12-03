@@ -38,7 +38,8 @@ def create_state_file(tmpdir, extra_files=list(), dns=None, ip=None):
 
 
 def setup_mock(mocker, is_pid_running):
-    mocker.patch('os.getpgid')
+    mocker.patch('os.getpgid', return_value=PID)
+    mocker.patch('cpfs_nfs_common.get_process_tgid', return_value=PID)
     mocker.patch('cpfs_nfs_common.is_pid_running', return_value=is_pid_running)
 
     killpg_mock = mocker.patch('os.killpg')

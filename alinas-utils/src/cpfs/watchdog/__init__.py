@@ -17,7 +17,6 @@ import logging.handlers
 import os
 import site
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
@@ -54,12 +53,16 @@ def get_version():
     global VERSION
 
     if VERSION == 'unknown':
-        proc = subprocess.Popen("yum list --installed aliyun-alinas-utils | grep aliyun-alinas | awk '{ print $2 }'",
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True)
-        stdout, _ = proc.communicate()
+        command = "yum list --installed aliyun-alinas-utils | grep aliyun-alinas | awk '{ print $2 }'"
+        try:
+            returncode, stdout, _ = cpfs_nfs_common.run_command_with_timeout(
+                command, cpfs_nfs_common.VERSION_QUERY_TIMEOUT_SEC, shell=True)
+        except cpfs_nfs_common.CommandTimeoutError as e:
+            logging.warning('Failed to detect package version: %s', e)
+            return VERSION
         stdout = stdout.decode().strip()
 
-        if proc.returncode == 0 and stdout:
+        if returncode == 0 and stdout:
             VERSION = stdout
 
     return VERSION
@@ -67,22 +70,6 @@ def get_version():
 
 def get_local_dns(mount):
     return mount.server.split(':')[0]
-
-def start_proxy(child_procs, state_file, command):
-    # launch the tunnel in a process group so if it has any child processes, they can be killed easily
-    logging.info('Starting proxy: "%s"', ' '.join(command))
-
-    # no need to specify env
-    tunnel = subprocess.Popen(command, preexec_fn=os.setsid)
-
-    if not cpfs_nfs_common.is_hp_running(tunnel.pid, state_file):
-        raise RuntimeError('Failed to start proxy for {0}: command={1}'.format(state_file, command))
-
-    logging.info('Started proxy, pid: %d', tunnel.pid)
-
-    child_procs.append(tunnel)
-    return tunnel.pid
-
 
 # strong guarantee
 def clean_up_mount_state(state_file_dir, state_file, pid, is_running):
@@ -120,22 +107,35 @@ def clean_up_mount_state(state_file_dir, state_file, pid, is_running):
             if e.errno != errno.ENOENT:
                 raise
 
-# strong guarantee
-def restart_proxy(child_procs, state, state_file_dir, state_file):
-    new_tunnel_pid = start_proxy(child_procs, state_file, state['cmd'])
-    state['pid'] = new_tunnel_pid
+def is_proxy_config_changed_after_start(state, state_file_dir, state_file, tolerance_sec=2):
+    config_file = state.get('config_file')
+    if not config_file or not state.get('cmd'):
+        return False
+    try:
+        config_mtime = os.path.getmtime(config_file)
+        proc_start_time = cpfs_nfs_common.get_process_start_epoch(state['pid'])
+    except OSError as e:
+        logging.warning('Read config or process timestamp failed for %s: %s', state_file, str(e))
+        return False
+    if proc_start_time is None:
+        logging.warning('Process start time unavailable for %s pid=%s; skip config freshness check',
+                        state_file, state['pid'])
+        return False
+    if config_mtime <= proc_start_time:
+        return False
 
     try:
-        logging.debug('Rewriting %s with new pid: %d', state_file, new_tunnel_pid)
-        cpfs_nfs_common.rewrite_state_file(state, state_file_dir, state_file)
-    except:
-        try:
-            cpfs_nfs_common.kill_proxy(new_tunnel_pid)
-        except:
-            # kill failed, we can do nothing better than ignoring it
-            fatal_error('Failed to cleanup unused pid {0}'.format(new_tunnel_pid))
+        state_mtime = os.path.getmtime(os.path.join(state_file_dir, state_file))
+    except OSError as e:
+        logging.warning('Read state timestamp failed for %s: %s', state_file, str(e))
+        return False
+    verdict = cpfs_nfs_common.inspect_proxy_identity(state['pid'], state['cmd'], state_mtime, tolerance_sec)
+    if verdict != 'match':
+        logging.warning('Config is newer than proxy pid=%s for %s, but process identity is %s; skip automatic reload',
+                        state['pid'], state_file, verdict)
+        return False
+    return True
 
-        raise
 
 def check_alinas_mounts(watchdog, unmount_grace_period_sec_cfg, state_file_dir=STATE_FILE_DIR):
     nfs_mounts = cpfs_nfs_common.get_current_local_nfs_mounts()
@@ -174,10 +174,33 @@ def check_alinas_mounts(watchdog, unmount_grace_period_sec_cfg, state_file_dir=S
 
                 else:
                     if is_hp_running:
-                        logging.debug('Proxy for %s is running', state_file)
+                        if is_proxy_config_changed_after_start(state, state_file_dir, state_file):
+                            logging.warning('Config for %s changed after proxy started, reloading it', state_file)
+                            cpfs_nfs_common.reload_proxy(watchdog.child_procs, state, state_file_dir, state_file)
+                        else:
+                            logging.debug('Proxy for %s is running, config not changed.', state_file)
                     else:
-                        logging.warning('Proxy for %s is not running', state_file)
-                        restart_proxy(watchdog.child_procs, state, state_file_dir, state_file)
+                        # is_hp_running 的假阴性不能单独作为重拉依据：用严格身份判定区分原代理仍活、
+                        # 身份暂不可读、PID 已死或被复用。只有 mismatch 才能安全绕过当前 PID 启动替代实例。
+                        try:
+                            state_mtime = os.path.getmtime(os.path.join(state_file_dir, state_file))
+                        except OSError as e:
+                            logging.warning('Read state timestamp failed for %s; skip proxy identity check: %s',
+                                            state_file, str(e))
+                            continue
+                        verdict = cpfs_nfs_common.inspect_proxy_identity(state['pid'], state['cmd'], state_mtime)
+                        if verdict == 'mismatch':
+                            logging.warning('Proxy identity for %s pid=%s is mismatch; '
+                                            'starting replacement without signaling it', state_file, state['pid'])
+                            cpfs_nfs_common.start_and_record_proxy(
+                                watchdog.child_procs, state, state_file_dir, state_file)
+                            cpfs_nfs_common.wait_for_proxy_ready(state_file, state)
+                        elif verdict == 'unknown':
+                            logging.warning('Proxy identity for %s pid=%s is unconfirmed; '
+                                            'refusing to start a duplicate', state_file, state['pid'])
+                        else:
+                            logging.warning('Proxy identity for %s pid=%s still matches after liveness probe '
+                                            'false negative; refusing to start a duplicate', state_file, state['pid'])
         except MemoryError:
             raise
         except Exception as e:
@@ -195,6 +218,206 @@ def check_child_procs(child_procs):
             child_procs.remove(proc)
 
 
+def _safe_remove(path):
+    try:
+        os.remove(path)
+    except OSError as e:
+        if e.errno != errno.ENOENT:
+            logging.warning('Remove %s failed: %s', path, str(e))
+
+
+def clean_stale_tmp_state(state_file_dir, tmp_name, dns, start_time_tolerance_sec=2):
+    """
+    清理超龄的 '~<dns>' 残留。写者有两类：mount 事务（write_state_file 与 rename 之间）与
+    改写链（start_and_record_proxy/mark_as_unmounted/ZombieSessionDetector 等经 rewrite_state_file 同样
+    先写 '~<dns>' 再 rename），信号杀都会留下残留；调用方必须已试锁 <dns>.lock 成功，
+    保证没有持该锁的在途写者。
+    处置分级（tmp 里的活代理可能正在服务已生效的内核挂载，杀掉会打断活挂载；
+    tmp 与正式 state 的 pid 均按 inspect_proxy_identity 三态判定——is_pid_running
+    只探存活不探身份，pid 被复用时会把死代理误判成活，不能单独作为开杀依据）：
+      - tmp 记录的身份匹配（'match'），且正式 state 缺失/读不出或其 pid 确认不对应
+        原代理（'mismatch'，已死或被复用）
+        -> 采纳：rename 为正式 state 补完被中断的 commit，交还 check_alinas_mounts 管理；
+      - tmp 与正式 state 的 pid 身份均匹配（双 'match'）-> tmp 代理是多余孤儿，杀掉；
+        确认已死才删文件，kill_proxy_gracefully 不保证死亡（SIGTERM 超时后身份复核
+        非 match 会跳过 SIGKILL），未确认死亡则保留 tmp 交下轮重试；
+      - 任一侧身份核实不了（'unknown'，/proc 信息读不出）-> 保留 tmp 下轮重试：
+        tmp 侧 unknown 时 tmp 可能是该代理的唯一引用，删除会使服务活挂载的代理脱管成孤儿；
+        formal 侧 unknown 时既不得杀 tmp（formal 可能已死，tmp 才是真身）也不得采纳
+        （formal 若真活着，覆盖其 state 会使其脱管）；
+      - tmp 的 pid 确认不对应记录的目标进程（'mismatch'，已死或被复用）-> 只删文件。
+    """
+    tmp_path = os.path.join(state_file_dir, tmp_name)
+    try:
+        state_mtime = os.path.getmtime(tmp_path)
+    except OSError as e:
+        # 持锁调用方锁内重判与本函数读取之间，文件被写者 rename/删除，无可清理；
+        # 不护则 ENOENT 冒泡到调用方 except 打出一条误导性的 logging.exception
+        logging.info('Stale tmp state %s vanished before cleanup, nothing to do: %s', tmp_name, str(e))
+        return
+    state = cpfs_nfs_common.load_state_file(state_file_dir, tmp_name)
+    if not state:
+        logging.warning('Unparsable stale tmp state file %s, removing it', tmp_path)
+        _safe_remove(tmp_path)
+        return
+
+    pid = state.get('pid')
+    formal_state = cpfs_nfs_common.load_state_file(state_file_dir, dns)
+    if formal_state and formal_state.get('pid') == pid:
+        # 改写链残留可达（rewrite 前后 pid 不变，如 mark_as_unmounted）；tmp 里新增的标记丢了也能自愈：
+        # check_alinas_mounts 下一轮会重新推导并重写；绝不杀正式 state 管理中的 pid
+        logging.warning('Tmp state %s references pid=%s also referenced by formal state, only removing tmp file',
+                        tmp_name, pid)
+        _safe_remove(tmp_path)
+        return
+
+    if state.get('nas_dns') != dns:
+        # 文件名与内容不一致的病态 state，无法确定 pid 归属，只删文件不杀进程
+        logging.warning('Tmp state %s records mismatched nas_dns=%s, only removing tmp file',
+                        tmp_name, state.get('nas_dns'))
+        _safe_remove(tmp_path)
+        return
+
+    verdict = cpfs_nfs_common.inspect_proxy_identity(
+        pid, state.get('cmd'), latest_allowed_start_time=state_mtime,
+        tolerance_sec=start_time_tolerance_sec)
+    if verdict == 'match':
+        formal_path = os.path.join(state_file_dir, dns)
+        formal_pid = formal_state.get('pid') if formal_state else None
+        if formal_pid:
+            # 正式 state 的 pid 同样按三态身份判定：is_pid_running 只探存活不探身份，
+            # 正式代理死掉且 pid 被无关进程复用后（容器/小 pid 空间下并非罕见），
+            # 裸探活会误判“正式指向另一活进程”而杀掉正在服务活挂载的 tmp 代理
+            try:
+                formal_mtime = os.path.getmtime(formal_path)
+            except OSError:
+                # 正式 state 的 mtime 读不出（恰被删除/异常）：无启动时间上界可校验，
+                # 按 'unknown' 保守处置
+                formal_mtime = None
+            formal_verdict = ('unknown' if formal_mtime is None else
+                              cpfs_nfs_common.inspect_proxy_identity(
+                                  formal_pid, formal_state.get('cmd'),
+                                  latest_allowed_start_time=formal_mtime,
+                                  tolerance_sec=start_time_tolerance_sec))
+        else:
+            # 正式 state 缺失/读不出：没有可核实的正式代理，等价于 'mismatch'
+            formal_verdict = 'mismatch'
+
+        if formal_verdict == 'unknown':
+            # 正式代理活着但身份核实不了：既不得杀 tmp（正式可能已死，tmp 才是真身），
+            # 也不得采纳（正式若真活着，覆盖其 state 会使其脱管），保留 tmp 下轮重试
+            logging.warning('Formal state pid=%s identity unverified, keeping tmp %s for next scan',
+                            formal_pid, tmp_name)
+            return
+        if formal_verdict == 'mismatch':
+            # 正式 state 缺失/读不出，或其 pid 确认已死/被复用：同一 config 的 ip:port 不可能被两个
+            # haproxy 同时 bind，tmp 里身份确认的活代理就是唯一存活者，典型来自被中断的 start_and_record_proxy
+            # （先拉新代理再改写 state），它正在服务活挂载，杀它会打断在线 NFS IO；采纳补完被中断的
+            # commit，交还 check_alinas_mounts 管理（有挂载则管理，无挂载则宽限期回收）
+            logging.warning('Adopting live proxy pid=%d from stale tmp state: rename %s to %s, dns=%s, formal_pid=%s',
+                            pid, tmp_path, formal_path, dns, formal_pid)
+            try:
+                os.rename(tmp_path, formal_path)
+            except OSError as e:
+                # 采纳失败不杀进程不回退删除，留下 tmp 等下一轮扫描重试
+                logging.warning('Adopt %s failed, will retry next scan: %s', tmp_path, str(e))
+            return
+        # 双 'match'：正式 state 指向另一个身份确认的活进程，tmp 代理才是多余孤儿（端口绑定互斥下几乎不可达，逻辑完整性保留）
+        logging.warning('Killing orphan haproxy pid=%d while formal state references live pid=%s: dns=%s, cmd=%s',
+                        pid, formal_pid, dns, state.get('cmd'))
+        cpfs_nfs_common.kill_proxy_gracefully(
+            pid, cmd=state.get('cmd'), latest_allowed_start_time=state_mtime,
+            tolerance_sec=start_time_tolerance_sec)
+        if cpfs_nfs_common.is_pid_running(pid):
+            # kill_proxy_gracefully 不保证死亡：SIGTERM 超时后身份复核非 match（unknown/mismatch）
+            # 只记日志就 return，不发 SIGKILL。未确认死亡不删 tmp——它可能仍是这个活代理的
+            # 唯一引用，删了会脱管成永久孤儿；保留交下轮扫描重试（若实为 pid 被复用，
+            # 下轮 inspect_proxy_identity 会因启动时间过新判 mismatch 再删）
+            logging.warning('Orphan haproxy pid=%d still alive after kill attempt, keeping tmp %s for next scan',
+                            pid, tmp_name)
+            return
+    elif verdict == 'unknown':
+        # 进程活着但 /proc 信息读不出：无法区分原代理与 pid 复用。若正式 state 缺失，tmp 是该代理
+        # 的唯一引用，它可能正在服务已生效的内核挂载，删 tmp 会造成脱管孤儿；
+        # 保留 tmp 下轮重试：信息可读后走采纳/杀，进程确认死亡后走删除
+        logging.warning('Stale tmp state %s: pid=%s is alive but identity unverified, keeping tmp for next scan',
+                     tmp_name, pid)
+        return
+    else:
+        logging.info('Stale tmp state %s: pid=%s is not a live matching haproxy, only removing tmp file',
+                     tmp_name, pid)
+    _safe_remove(tmp_path)
+
+
+def check_stale_tmp_state_files(last_scan_time, state_file_dir=STATE_FILE_DIR,
+                                scan_interval_sec=60,
+                                stale_age_sec=60,
+                                start_time_tolerance_sec=2):
+    """
+    周期扫描超龄的 '~<dns>' state 残留（dns 须符合 is_state_file_name 规则，排除 '~~<dns>'、
+    '~haproxy-config.<dns>' 等非 state 改写 tmp），回收写者被信号杀后遗留的孤儿/未完成 commit。
+    '~<dns>' 的写者有两类：mount 事务（write_state_file 与 rename，全程持 <dns>.lock）与改写链
+    （rewrite_state_file 同样先写 '~<dns>' 再 rename，多数在 <dns>.lock 下执行，不持锁者如
+    ZombieSessionDetector 线程仅为毫秒级写入；lockf 按 (进程, inode) 归属，对本进程内不持锁
+    的写者试锁拦不住，由年龄阈值锁外初判 + 锁内重判双重兜底），故：
+      - 试锁失败 -> 有持锁写者在途，跳过（绝不动合法在途文件）；
+      - 试锁成功且锁内重取 mtime 仍超龄 -> 写者已死，交 clean_stale_tmp_state 分级处置
+        （采纳/杀/仅删文件）；锁内未超龄 -> 锁外初判后被不持锁写者重写过的在途文件，跳过。
+    返回本次扫描时间供主循环节流。
+    """
+    now = time.time()
+    if now - last_scan_time < scan_interval_sec:
+        return last_scan_time
+
+    try:
+        names = os.listdir(state_file_dir)
+    except OSError as e:
+        if e.errno != errno.ENOENT:
+            # 目录尚不存在（ENOENT）属正常；其它错误（EACCES/ENOTDIR 等）必须留线索，
+            # 否则对账扫长期静默失效无从发现
+            logging.warning('List state dir %s failed, stale tmp scan skipped: %s', state_file_dir, str(e))
+        return now
+
+    for name in names:
+        if not name.startswith('~'):
+            continue
+        dns = name[1:]
+        if not cpfs_nfs_common.is_state_file_name(dns):
+            # '~~<dns>'（mark_as_unmounted 重写 '~<dns>' 的二级 tmp）与 '~haproxy-config.<dns>'（config 重写 tmp）
+            # 不是事务临时 state：解析出的 dns 会使 try_lock 探向 '~<dns>.lock' 等错误锁文件，
+            # 在途挂载保护失效，且清理动作可能干扰 in-flight 重写，一律跳过
+            continue
+        tmp_path = os.path.join(state_file_dir, name)
+        try:
+            if not os.path.isfile(tmp_path) or now - os.path.getmtime(tmp_path) < stale_age_sec:
+                continue
+            # mount 过程中会拿 dns 的锁，这里是防止正在 mount，清理的是tmp文件及对应的haproxy
+            with cpfs_nfs_common.try_lock_file(dns, state_file_dir) as acquired:
+                if not acquired:
+                    logging.debug('Skip stale tmp state %s: mount transaction in progress', name)
+                    continue
+                if not os.path.exists(tmp_path):
+                    continue
+                try:
+                    mtime = os.path.getmtime(tmp_path)
+                except OSError:
+                    # 锁内重判前文件被写者 rename/删除（如不持 dns 锁的线程恰好完成改写），无可清理
+                    continue
+                if now - mtime < stale_age_sec:
+                    # 不持 dns 锁的写者（如本进程 ZombieSessionDetector 线程，lockf 对同进程不互斥）
+                    # 可能在锁外年龄判定与加锁之间把 '~<dns>' 重写成全新文件（open 'w' truncate
+                    # 并刷新 mtime）：未超龄说明是在途新文件而非锁外判定的那份超龄残留，跳过，
+                    # TOCTOU 窗口收敛到锁内判定与后续读取之间的毫秒级
+                    continue
+                clean_stale_tmp_state(state_file_dir, name, dns, start_time_tolerance_sec)
+        except MemoryError:
+            raise
+        except Exception:
+            logging.exception('Clean stale tmp state %s failed', name)
+
+    return now
+
+
 def parse_arguments(args=None):
     if args is None:
         args = sys.argv
@@ -204,7 +427,7 @@ def parse_arguments(args=None):
         sys.exit(0)
 
     if '--version' in args[1:]:
-        sys.stdout.write('%s Version: %s\n' % (args[0], VERSION))
+        sys.stdout.write('%s Version: %s\n' % (args[0], get_version()))
         sys.exit(0)
 
 # kill and restart, don't resort to more complicated methods since it's a nontrivial task
@@ -223,23 +446,23 @@ class RestartCommand(object):
             logging.warning('Local id not found: local_id=%s', self._local_id)
             return
 
-        state = watchdog.load_state_file(self._state_file_dir, self._local_id)
-        if not state:
-            logging.warning('State file not found: local_id=%s, dir=%s', self._local_id, self._state_file_dir)
-            return
+        with cpfs_nfs_common.lock_file(self._local_id, self._state_file_dir) as _:
+            state = watchdog.load_state_file(self._state_file_dir, self._local_id)
+            if not state:
+                logging.warning('State file not found: local_id=%s, dir=%s', self._local_id, self._state_file_dir)
+                return
 
-        logging.info('Restart proxy: local_dns=%s', self._local_id)
-        self._reload(state, watchdog.child_procs)
+            logging.info('Restart proxy: local_dns=%s', self._local_id)
+            self._reload(state, watchdog.child_procs)
 
     def _reload(self, state, child_procs):
-        pid = state['pid']
-        cpfs_nfs_common.kill_proxy(pid)
-        restart_proxy(child_procs, state, self._state_file_dir, self._local_id)
+        cpfs_nfs_common.reload_proxy(child_procs, state, self._state_file_dir, self._local_id)
 
 
 class RefreshDnsCommand(RestartCommand):
-    def __init__(self, local_id, state_file_dir):
+    def __init__(self, local_id, state_file_dir, resolve_available_retry_times=cpfs_nfs_common.DEFAULT_RESOLVE_AVAILABLE_RETRY_TIMES):
         RestartCommand.__init__(self, local_id, state_file_dir)
+        self._resolve_available_retry_times = resolve_available_retry_times
 
     def run(self, nfsmounts, watchdog):
         if self._local_id not in nfsmounts:
@@ -251,11 +474,7 @@ class RefreshDnsCommand(RestartCommand):
             logging.warning('State file not found: local_id=%s, dir=%s', self._local_id, self._state_file_dir)
             return
 
-        find_new_server = False
-        old_primary_server = state['nas_ip']
-        old_backup_server = state['backup_ip']
-        new_primary_server = ""
-        new_backup_server = ""
+        old_primary_server, old_backup_server = cpfs_nfs_common.get_haproxy_backends(state['config_file'])
         nas_dns = state['nas_dns']
         need_resolve = False
 
@@ -274,26 +493,19 @@ class RefreshDnsCommand(RestartCommand):
         if not need_resolve:
             return
 
-        # try resolve new server
-        for _ in range(3):
-            new_primary_server, new_backup_server = cpfs_nfs_common.resolve_cpfs_dns(nas_dns)
-            if cpfs_nfs_common.is_server_ready(new_primary_server, mount_port):
-                find_new_server = True
-                break
-
-        if not find_new_server:
-            logging.error('Refresh dns failed, not find new available servers: local_id=%s, old_primary_server=%s, old_backup_server=%s, new_primary_server=%s, new_backup_server=%s',
-                    self._local_id, old_primary_server, old_backup_server, new_primary_server, new_backup_server)
+        new_primary_server, new_backup_server = cpfs_nfs_common.resolve_available_cpfs_dns(
+            nas_dns, mount_port, self._resolve_available_retry_times)
+        if new_primary_server is None:
+            logging.error('Refresh dns failed, no reachable server found: local_id=%s, dns=%s, mount_port=%s, '
+                          'old_primary_server=%s, old_backup_server=%s; keeping the current configuration',
+                          self._local_id, nas_dns, mount_port, old_primary_server, old_backup_server)
             return
 
         logging.info('Refresh dns: local_id=%s, old_primary_server=%s, old_backup_server=%s, new_primary_server=%s, new_backup_server=%s',
                     self._local_id, old_primary_server, old_backup_server, new_primary_server, new_backup_server)
 
-        state['nas_ip'] = new_primary_server
-        state['backup_ip'] = new_backup_server
-
-        cpfs_nfs_common.update_haproxy_config_file(self._local_id, old_primary_server, old_backup_server, new_primary_server, new_backup_server)
-        self._reload(state, watchdog.child_procs)
+        cpfs_nfs_common.update_haproxy_backends_and_restart(
+            watchdog.child_procs, self._local_id, new_primary_server, new_backup_server, self._state_file_dir)
 
 class ReloadCommand(object):
     def run(self, nfsmounts, watchdog):
@@ -599,6 +811,9 @@ class DnsRefresher(object):
                                                default=120,
                                                minvalue=60,
                                                maxvalue=24 * 3600)
+        self._resolve_available_retry_times = config.getint(
+            CONFIG_SECTION, 'resolve_available_retry_times',
+            default=cpfs_nfs_common.DEFAULT_RESOLVE_AVAILABLE_RETRY_TIMES, minvalue=1, maxvalue=10)
         self._eventbus = eventbus
         self._watchdog = watchdog
         self._state_file_dir = state_file_dir
@@ -637,15 +852,15 @@ class DnsRefresher(object):
             return
 
         nas_dns = state['nas_dns']
-        nas_ip = state['nas_ip']
-        backup_ip = state['backup_ip']
+        nas_ip, backup_ip = cpfs_nfs_common.get_haproxy_backends(state['config_file'])
         mount_port = cpfs_nfs_common.get_mount_port_from_haproxy_config(state['config_file'])
         
         primary_die = not cpfs_nfs_common.is_server_ready(nas_ip, mount_port)
         primary_shrink = not cpfs_nfs_common.cpfs_dns_contains_ip(nas_dns, nas_ip)
         if primary_shrink or (primary_die and not cpfs_nfs_common.is_server_ready(backup_ip, mount_port)):
             logging.warning('Old server has died, try to change dns to new server: local_id=%s, dns=%s, old_primary_server=%s, old_backup_server=%s', local_id, nas_dns, nas_ip, backup_ip)
-            self._eventbus.append(RefreshDnsCommand(local_id, self._state_file_dir))
+            self._eventbus.append(RefreshDnsCommand(
+                local_id, self._state_file_dir, self._resolve_available_retry_times))
 
     def start(self):
         logging.info('DnsRefresher is starting')
@@ -1002,19 +1217,31 @@ def main():
     cpfs_nfs_common.check_env()
 
     config = cpfs_nfs_common.read_config(CONFIG_FILE)
+    cpfs_nfs_common.configure_timeouts(config, CONFIG_SECTION)
     cpfs_nfs_common.bootstrap_logging(config, LOG_DIR, LOG_FILE, CONFIG_SECTION)
 
     poll_interval_sec = config.getint(CONFIG_SECTION, 'poll_interval_sec', default=1, minvalue=1, maxvalue=60)
     unmount_grace_period_sec = config.getint(CONFIG_SECTION, 'unmount_grace_period_sec',
                                              default=30, minvalue=10, maxvalue=600)
+    stale_tmp_scan_interval_sec = config.getint(CONFIG_SECTION, 'stale_tmp_scan_interval_sec',
+                                                default=60, minvalue=10, maxvalue=3600)
+    stale_tmp_age_sec = config.getint(CONFIG_SECTION, 'stale_tmp_age_sec',
+                                      default=60, minvalue=10, maxvalue=3600)
+    proxy_start_time_tolerance_sec = config.getint(CONFIG_SECTION, 'proxy_start_time_tolerance_sec',
+                                                   default=2, minvalue=0, maxvalue=60)
 
     watchdog = Watchdog(config)
     try:
         watchdog.start()
 
+        last_tmp_scan_time = 0
         while True:
             check_alinas_mounts(watchdog, unmount_grace_period_sec)
             check_child_procs(watchdog.child_procs)
+            last_tmp_scan_time = check_stale_tmp_state_files(last_tmp_scan_time,
+                                                             scan_interval_sec=stale_tmp_scan_interval_sec,
+                                                             stale_age_sec=stale_tmp_age_sec,
+                                                             start_time_tolerance_sec=proxy_start_time_tolerance_sec)
 
             time.sleep(poll_interval_sec)
     finally:

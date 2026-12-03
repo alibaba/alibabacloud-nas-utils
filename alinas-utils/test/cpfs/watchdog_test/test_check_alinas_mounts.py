@@ -34,9 +34,10 @@ def setup_mocks(mocker, mounts, state_files, is_pid_running=True):
     mocker.patch('time.time', return_value=TIME + GRACE_PERIOD + 1)
 
     clean_up_mock = mocker.patch('watchdog.clean_up_mount_state')
-    restart_proxy = mocker.patch('watchdog.restart_proxy')
+    start_and_record_proxy = mocker.patch('cpfs_nfs_common.start_and_record_proxy')
+    mocker.patch('cpfs_nfs_common.wait_for_proxy_ready')
 
-    return clean_up_mock, restart_proxy
+    return clean_up_mock, start_and_record_proxy
 
 
 def _setup_watchdog_mock(mocker):
@@ -58,15 +59,15 @@ def create_state_file(tmpdir, state=STATE):
 
 
 def test_no_state_files(mocker):
-    clean_up_mock, restart_proxy = setup_mocks(mocker,
-                                               mounts={'mnt': watchdog.Mount('127.0.0.1', '/mnt', 'nfs4', '', '0', '0')},
-                                               state_files={})
+    clean_up_mock, start_and_record_proxy = setup_mocks(mocker,
+                                                        mounts={'mnt': watchdog.Mount('127.0.0.1', '/mnt', 'nfs4', '', '0', '0')},
+                                                        state_files={})
     wd = _setup_watchdog_mock(mocker)
 
     watchdog.check_alinas_mounts(wd, GRACE_PERIOD)
 
     clean_up_mock.assert_not_called()
-    restart_proxy.assert_not_called()
+    start_and_record_proxy.assert_not_called()
     wd.handle_events.assert_called_once()
 
 
@@ -74,12 +75,12 @@ def test_malformed_state_file(mocker, tmpdir):
     state_file_dir, state_file = create_state_file(tmpdir, 'not-json')
 
     wd = _setup_watchdog_mock(mocker)
-    clean_up_mock, restart_proxy = setup_mocks(mocker, mounts={}, state_files={'mnt': state_file})
+    clean_up_mock, start_and_record_proxy = setup_mocks(mocker, mounts={}, state_files={'mnt': state_file})
 
     watchdog.check_alinas_mounts(wd, GRACE_PERIOD, state_file_dir)
 
     clean_up_mock.assert_not_called()
-    restart_proxy.assert_not_called()
+    start_and_record_proxy.assert_not_called()
     wd.handle_events.assert_called_once()
 
 
@@ -89,12 +90,12 @@ def test_no_mount_for_state_file(mocker, tmpdir):
     state_file_dir, state_file = create_state_file(tmpdir, state)
 
     wd = _setup_watchdog_mock(mocker)
-    clean_up_mock, restart_proxy = setup_mocks(mocker, mounts={}, state_files={'mnt': state_file})
+    clean_up_mock, start_and_record_proxy = setup_mocks(mocker, mounts={}, state_files={'mnt': state_file})
 
     watchdog.check_alinas_mounts(wd, GRACE_PERIOD, state_file_dir)
 
     clean_up_mock.assert_not_called()
-    restart_proxy.assert_not_called()
+    start_and_record_proxy.assert_not_called()
     wd.handle_events.assert_called_once()
 
 
@@ -105,12 +106,12 @@ def test_no_mount_for_state_file_out_of_grace_period(mocker, tmpdir):
     state_file_dir, state_file = create_state_file(tmpdir, state)
 
     wd = _setup_watchdog_mock(mocker)
-    clean_up_mock, restart_proxy = setup_mocks(mocker, mounts={}, state_files={'mnt': state_file})
+    clean_up_mock, start_and_record_proxy = setup_mocks(mocker, mounts={}, state_files={'mnt': state_file})
 
     watchdog.check_alinas_mounts(wd, GRACE_PERIOD, state_file_dir)
 
     clean_up_mock.assert_called_once()
-    restart_proxy.assert_not_called()
+    start_and_record_proxy.assert_not_called()
     wd.handle_events.assert_called_once()
 
 
@@ -121,12 +122,12 @@ def test_no_mount_for_state_file_in_grace_period(mocker, tmpdir):
     state_file_dir, state_file = create_state_file(tmpdir, state)
 
     wd = _setup_watchdog_mock(mocker)
-    clean_up_mock, restart_proxy = setup_mocks(mocker, mounts={}, state_files={'mnt': state_file})
+    clean_up_mock, start_and_record_proxy = setup_mocks(mocker, mounts={}, state_files={'mnt': state_file})
 
     watchdog.check_alinas_mounts(wd, GRACE_PERIOD, state_file_dir)
 
     clean_up_mock.assert_not_called()
-    restart_proxy.assert_not_called()
+    start_and_record_proxy.assert_not_called()
     wd.handle_events.assert_called_once()
 
 
@@ -134,14 +135,15 @@ def test_tls_not_running(mocker, tmpdir):
     state_file_dir, state_file = create_state_file(tmpdir)
 
     wd = _setup_watchdog_mock(mocker)
-    clean_up_mock, restart_proxy = setup_mocks(mocker,
-                                               mounts={'mnt': watchdog.Mount('127.0.0.1', '/mnt', 'nfs4', '', '0', '0')},
-                                               state_files={'mnt': state_file}, is_pid_running=False)
+    clean_up_mock, start_and_record_proxy = setup_mocks(
+        mocker,
+        mounts={'mnt': watchdog.Mount('127.0.0.1', '/mnt', 'nfs4', '', '0', '0')},
+        state_files={'mnt': state_file}, is_pid_running=False)
 
     watchdog.check_alinas_mounts(wd, GRACE_PERIOD, state_file_dir)
 
     clean_up_mock.assert_not_called()
-    restart_proxy.assert_called_once()
+    start_and_record_proxy.assert_called_once()
     wd.handle_events.assert_called_once()
 
 
@@ -149,15 +151,16 @@ def test_extra_mount(mocker, tmpdir):
     state_file_dir, state_file = create_state_file(tmpdir)
 
     wd = _setup_watchdog_mock(mocker)
-    clean_up_mock, restart_proxy = setup_mocks(mocker,
-                                               mounts={
-                                                   'mnt': watchdog.Mount('127.0.0.1', '/mnt', 'nfs4', '', '0', '0'),
-                                                   'mnt2': watchdog.Mount('192.168.1.1', '/mnt2', 'nfs4', '', '0', '0'),
-                                               },
-                                               state_files={'mnt': state_file})
+    clean_up_mock, start_and_record_proxy = setup_mocks(
+        mocker,
+        mounts={
+            'mnt': watchdog.Mount('127.0.0.1', '/mnt', 'nfs4', '', '0', '0'),
+            'mnt2': watchdog.Mount('192.168.1.1', '/mnt2', 'nfs4', '', '0', '0'),
+        },
+        state_files={'mnt': state_file})
 
     watchdog.check_alinas_mounts(wd, GRACE_PERIOD, state_file_dir)
 
     clean_up_mock.assert_not_called()
-    restart_proxy.assert_not_called()
+    start_and_record_proxy.assert_not_called()
     wd.handle_events.assert_called_once()

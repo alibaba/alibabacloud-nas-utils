@@ -1855,13 +1855,16 @@ def schedule_clean_up_mount_files(log_file_dir=LOG_DIR, state_file_dir=STATE_FIL
             mount_file_dir = os.path.join(log_file_dir, mount_name) # /var/log/aliyun/alinas/efc-xxx/
             try_clean_up_logs(mount_file_dir, 'efclog' if is_new_name else 'eaclog', 'efc.LOG' if is_new_name else 'eac.LOG')
             try_clean_up_logs(mount_file_dir, 'vsclog', 'vsc.LOG')
+            try_clean_up_logs(mount_file_dir, 'cachelog', 'cache_access.LOG')
             eac_log_dir = os.path.join(mount_file_dir, 'efclog' if is_new_name else 'eaclog')
             vsc_log_dir = os.path.join(mount_file_dir, 'vsclog')
+            cache_access_log_dir = os.path.join(mount_file_dir, 'cachelog')
             eac_dir_empty = not os.path.exists(eac_log_dir) or not os.listdir(eac_log_dir)
             vsc_dir_empty = not os.path.exists(vsc_log_dir) or not os.listdir(vsc_log_dir)
-            if eac_dir_empty and vsc_dir_empty:
-                    logging.warning("cleanup efc log dir:%s", mount_file_dir)
-                    shutil.rmtree(mount_file_dir)
+            cache_access_dir_empty = not os.path.exists(cache_access_log_dir) or not os.listdir(cache_access_log_dir)
+            if eac_dir_empty and vsc_dir_empty and cache_access_dir_empty:
+                logging.warning("cleanup efc log dir:%s", mount_file_dir)
+                shutil.rmtree(mount_file_dir)
         except IOError as e:
             logging.exception('clean up eac mount files failed: msg=%s', str(e))
             continue

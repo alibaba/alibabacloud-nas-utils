@@ -130,6 +130,33 @@ def test_create_unas_mount_dir(mocker, tmpdir):
     assert log_conf_context.find(log_path_prefix) != -1
 
 
+def test_create_unas_mount_dir_routes_cache_access_log(tmpdir):
+    mount_uuid = 'mount_uuid_test'
+    # template carrying both the efc log and the cache access log LogFilePath
+    log_conf_template = (
+        '"LogFilePath": "/var/log/efc.LOG",\n'
+        '"LogFilePath": "/var/log/cache_access.LOG",\n'
+    )
+    template_path = str(tmpdir.join('log_conf.efc.json'))
+    with open(template_path, 'w') as f:
+        f.write(log_conf_template)
+    mount_alinas.UNAS_LOG_CONF_TEMPLATE_PATH = template_path
+
+    mount_alinas.create_unas_mount_dir({}, mount_uuid, global_dir=str(tmpdir))
+
+    dir_path = tmpdir.join('efc-' + mount_uuid)
+    # cache_access.LOG must be split into its own cachelog dir
+    assert sorted(d.basename for d in dir_path.listdir()) == ['cachelog', 'efclog', 'log_conf.efc.json']
+    assert dir_path.join('cachelog').check(dir=1)
+    assert dir_path.join('efclog').check(dir=1)
+
+    conf = dir_path.join('log_conf.efc.json').read()
+    # efc.LOG -> efclog/<ts>/efc.LOG ; cache_access.LOG -> cachelog/<ts>/cache_access.LOG
+    assert conf.count('/efclog/') == 1
+    assert conf.count('/cachelog/') == 1
+    assert conf.count('cache_access.LOG') == 1
+
+
 def test_check_sessmgr_alive(mocker):
     # sessmgr already alive
     find = mocker.patch(

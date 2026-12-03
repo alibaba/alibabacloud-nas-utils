@@ -1956,6 +1956,8 @@ def create_unas_mount_dir(options, mount_uuid, global_dir=UNAS_LOG_DIR):
                 |-- efc.LOG (log_path)
             |-- vsclog (vsc_log_dir_path)
                 |-- vsc.LOG (vsc_log_path)
+            |-- cachelog (cache_log_dir_path)
+                |-- cache_access.LOG (cache_access_log_path)
     '''
 
     LOG_FILE_PATH_NAME = 'LogFilePath'
@@ -1973,6 +1975,11 @@ def create_unas_mount_dir(options, mount_uuid, global_dir=UNAS_LOG_DIR):
         if not os.path.exists(log_dir_path):
             os.makedirs(log_dir_path, exist_ok=True)
 
+        # cache access log goes to its own dir, not mixed with efc log;
+        # created lazily below only when the efc conf actually routes
+        # cache_access.LOG so we don't leave an empty cachelog dir
+        cache_log_dir_path = os.path.join(dir_path, "cachelog", current)
+
         # dynamic update unas log conf content
         log_conf_path = os.path.join(dir_path, "log_conf.efc.json")
         tmp_log_conf_path = os.path.join(dir_path, "~log_conf.efc.json")
@@ -1981,7 +1988,12 @@ def create_unas_mount_dir(options, mount_uuid, global_dir=UNAS_LOG_DIR):
                 item = line.split(":")[0]
                 if item.find(LOG_FILE_PATH_NAME) != -1:
                     log_name = line.split("/")[-1].split('"')[0]
-                    log_path = os.path.join(log_dir_path, log_name)
+                    if log_name == "cache_access.LOG":
+                        if not os.path.exists(cache_log_dir_path):
+                            os.makedirs(cache_log_dir_path, exist_ok=True)
+                        log_path = os.path.join(cache_log_dir_path, log_name)
+                    else:
+                        log_path = os.path.join(log_dir_path, log_name)
                     new_line = item + ":" + ('"%s"' % log_path) + ",\n"
                     f.writelines(new_line)
                 else:

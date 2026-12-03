@@ -51,7 +51,8 @@ def test_write_state_file(mocker, tmpdir):
     assert FILES == state.get('files')
     assert LOCAL_DNS == state.get('local_dns')
     assert PROXY == state.get('local_ip')
-    assert state.get('nas_ip') == NAS_IP
+    assert 'nas_ip' not in state
+    assert 'backup_ip' not in state
     assert state.get('nas_dns') == NAS_DNS
     assert state.get('mountpoint') == MNT
     assert state.get('timeo') == 45

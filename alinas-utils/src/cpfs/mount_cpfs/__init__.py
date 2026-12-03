@@ -176,6 +176,19 @@ backend bk2049
 """
 
 WATCHDOG_SERVICE = 'aliyun-cpfs-mount-watchdog'
+PORT_CHECK_TIMEOUT_SEC = 5
+SERVICE_MANAGER_QUERY_TIMEOUT_SEC = 10
+
+
+def configure_mount_timeouts(config):
+    global PORT_CHECK_TIMEOUT_SEC
+    global SERVICE_MANAGER_QUERY_TIMEOUT_SEC
+
+    PORT_CHECK_TIMEOUT_SEC = config.getint(
+        CONFIG_SECTION, 'port_check_timeout_sec', default=5, minvalue=1, maxvalue=60)
+    SERVICE_MANAGER_QUERY_TIMEOUT_SEC = config.getint(
+        CONFIG_SECTION, 'service_manager_query_timeout_sec', default=10, minvalue=1, maxvalue=300)
+
 
 MountContext = namedtuple('MountContext', ('config', 'init_system', 'dns', 'fs_id', 'path', 'mountpoint', 'options'))
 
@@ -184,12 +197,16 @@ def get_version():
     global VERSION
 
     if VERSION == 'unknown':
-        proc = subprocess.Popen("yum list --installed aliyun-alinas-utils | grep aliyun-alinas | awk '{ print $2 }'",
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True)
-        stdout, _ = proc.communicate()
+        command = "yum list --installed aliyun-alinas-utils | grep aliyun-alinas | awk '{ print $2 }'"
+        try:
+            returncode, stdout, _ = cpfs_nfs_common.run_command_with_timeout(
+                command, cpfs_nfs_common.VERSION_QUERY_TIMEOUT_SEC, shell=True)
+        except cpfs_nfs_common.CommandTimeoutError as e:
+            logging.warning('Failed to detect package version: %s', e)
+            return VERSION
         stdout = stdout.decode().strip()
 
-        if proc.returncode == 0 and stdout:
+        if returncode == 0 and stdout:
             VERSION = stdout
 
     return VERSION
@@ -261,7 +278,8 @@ def cpfs_port_is_used(ip, port):
     # Use ss built-in filter
     cmd = 'ss -ntapH src {0}:{1} or dst {0}:{1}| grep -w {0}:{1}'.format(ip, port)
     with open(os.devnull, 'w') as devnull:
-        rc = subprocess.call(cmd, shell=True, stdout=devnull, stderr=devnull)
+        rc, _, _ = cpfs_nfs_common.run_command_with_timeout(
+            cmd, PORT_CHECK_TIMEOUT_SEC, shell=True, stdout=devnull, stderr=devnull)
         if rc == 0:
             return True
     return check_hp_in_use_port(ip, port)
@@ -412,7 +430,7 @@ def get_haproxy_socket_name(dns, options=None, state_file_dir=STATE_FILE_DIR,
             socket_path = construct_path_from_pattern(apparmor_pattern, hash_str)
             # 确保目录存在
             socket_dir = os.path.dirname(socket_path)
-            os.makedirs(socket_dir, exist_ok=True)
+            cpfs_nfs_common.makedirs_p(socket_dir)
             return socket_path
         else:
             # 如果没有AppArmor配置或没找到可写目录，则使用load_ha_proxy_path的默认结果
@@ -425,7 +443,7 @@ def get_haproxy_socket_name(dns, options=None, state_file_dir=STATE_FILE_DIR,
         socket_dir = os.path.dirname(socket_dir)
 
     # 确保目录存在
-    os.makedirs(socket_dir, exist_ok=True)
+    cpfs_nfs_common.makedirs_p(socket_dir)
 
     # 默认情况下使用标准命名
     return os.path.join(socket_dir, 'haproxy-%s.sock' % hash_str)
@@ -503,8 +521,7 @@ def write_haproxy_config_file(_, hp_config_dir, dns, proxy_ip, proxy_port, remot
 
     haproxy_config_file = os.path.join(hp_config_dir, 'haproxy-config.%s' % dns)
 
-    with open(haproxy_config_file, 'w') as f:
-        f.write(haproxy_config)
+    cpfs_nfs_common.atomic_write_file(haproxy_config_file, haproxy_config)
 
     logging.info('Generate haproxy configuration to %s: local_dns=%s, proxy_ip=%s',
                  haproxy_config_file, dns, proxy_ip)
@@ -561,8 +578,6 @@ def write_state_file(local_dns, ctx, tunnel_pid, command, config_file, files, st
         'local_dns': local_dns,
         'local_ip': ctx.options['proxy'],
         'nas_dns': ctx.dns,
-        'nas_ip': ctx.options['nas_ip'],
-        'backup_ip': ctx.options['backup_ip'],
         'proxy_port': ctx.options['proxy_port'],
         'mountpoint': os.path.abspath(ctx.mountpoint),
         'timeo': get_ali_timeout(ctx.options),
@@ -579,8 +594,8 @@ def write_state_file(local_dns, ctx, tunnel_pid, command, config_file, files, st
 
 def classify_haproxy_error(error_msg):
     # permission level
-    if re.search(rb'permission denied|operation not permitted', error_msg, re.IGNORECASE):
-        if re.search(rb'config', error_msg, re.IGNORECASE):
+    if re.search(br'permission denied|operation not permitted', error_msg, re.IGNORECASE):
+        if re.search(br'config', error_msg, re.IGNORECASE):
             return "Permission denied for reading configuration file. Please check security configuration or use another configuration path."
         else:
             return "Permission denied or Operation not permitted for ha proxy."
@@ -651,7 +666,13 @@ def check_network_status(fs_id, init_system, options):
         return
 
     with open(os.devnull, 'w') as devnull:
-        rc = subprocess.call(['systemctl', 'status', 'network.target'], stdout=devnull, stderr=devnull)
+        try:
+            rc, _, _ = cpfs_nfs_common.run_command_with_timeout(
+                ['systemctl', 'status', 'network.target'], SERVICE_MANAGER_QUERY_TIMEOUT_SEC,
+                stdout=devnull, stderr=devnull)
+        except cpfs_nfs_common.CommandTimeoutError as e:
+            logging.warning('Failed to query network.target status: %s', e)
+            rc = 1
 
         if rc != 0:
             fatal_error('Failed to mount %s because the network was not yet available, add "_netdev" to your mount options'
@@ -665,8 +686,12 @@ def start_watchdog(ctx):
 
     init_system = ctx.init_system
     if init_system == 'init':
-        proc = subprocess.Popen(['/sbin/status', WATCHDOG_SERVICE], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        status, _ = proc.communicate()
+        try:
+            _, status, _ = cpfs_nfs_common.run_command_with_timeout(
+                ['/sbin/status', WATCHDOG_SERVICE], SERVICE_MANAGER_QUERY_TIMEOUT_SEC)
+        except cpfs_nfs_common.CommandTimeoutError as e:
+            logging.warning('Failed to query %s status: %s', WATCHDOG_SERVICE, e)
+            return
         if 'stop' in status:
             with open(os.devnull, 'w') as devnull:
                 subprocess.Popen(['/sbin/start', WATCHDOG_SERVICE], stdout=devnull, stderr=devnull)
@@ -674,7 +699,12 @@ def start_watchdog(ctx):
             logging.debug('%s is already running', WATCHDOG_SERVICE)
 
     elif init_system == 'systemd':
-        rc = subprocess.call(['systemctl', 'is-active', '--quiet', WATCHDOG_SERVICE])
+        try:
+            rc, _, _ = cpfs_nfs_common.run_command_with_timeout(
+                ['systemctl', 'is-active', '--quiet', WATCHDOG_SERVICE], SERVICE_MANAGER_QUERY_TIMEOUT_SEC)
+        except cpfs_nfs_common.CommandTimeoutError as e:
+            logging.warning('Failed to query %s status: %s', WATCHDOG_SERVICE, e)
+            return
         if rc != 0:
             with open(os.devnull, 'w') as devnull:
                 subprocess.Popen(['systemctl', 'start', WATCHDOG_SERVICE], stdout=devnull, stderr=devnull)
@@ -721,7 +751,11 @@ def wait_for_proxy_ready(local_dns, proxy_ip, proxy_port, timeout=10):
 
     sleep_time = 0.001
     while time.time() < deadline:
-        if is_proxy_ready(proxy_ip, proxy_port):
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            break
+        if is_proxy_ready(proxy_ip, proxy_port,
+                          timeout=min(cpfs_nfs_common.PROXY_CONNECT_TIMEOUT_SEC, remaining)):
             return
         else:
             time.sleep(sleep_time)
@@ -730,8 +764,9 @@ def wait_for_proxy_ready(local_dns, proxy_ip, proxy_port, timeout=10):
     fatal_error('Cannot start proxy for {}'.format(local_dns))
 
 
-def is_proxy_ready(ip, port):
+def is_proxy_ready(ip, port, timeout=cpfs_nfs_common.PROXY_CONNECT_TIMEOUT_SEC):
     sk = socket.socket()
+    sk.settimeout(timeout)
     try:
         sk.connect((ip, port))
         return True
@@ -764,23 +799,27 @@ def detect_haproxy_version():
     return output[0]
 
 @contextmanager
-def start_tx(tx_name, ctx, is_ssl, state_file_dir=STATE_FILE_DIR):
+def start_tx(tx_name, ctx, is_ssl, state_file_dir=STATE_FILE_DIR, resolve_available_retry_times=cpfs_nfs_common.DEFAULT_RESOLVE_AVAILABLE_RETRY_TIMES):
     start_watchdog(ctx)
 
     if not os.path.exists(state_file_dir):
-        os.makedirs(state_file_dir, exist_ok=True)
+        cpfs_nfs_common.makedirs_p(state_file_dir)
 
     nas_ip = ""
     backup_ip = ""
     with cpfs_nfs_common.lock_alinas(state_file_dir) as _:
         host, port = choose_cpfs_proxy_addr(ctx.config)
-        nas_ip, backup_ip = cpfs_nfs_common.resolve_cpfs_dns(ctx.dns)
+        mount_port = int(ctx.options.get('mount_port', DEFAULT_TLS_MOUNT_PORT if is_ssl else DEFAULT_MOUNT_PORT))
+        nas_ip, backup_ip = cpfs_nfs_common.resolve_available_cpfs_dns(
+            ctx.dns, mount_port, resolve_available_retry_times)
+        if nas_ip is None:
+            fatal_error('No reachable server found for {} on port {} after checking all DNS records'.format(ctx.dns, mount_port))
         local_dns = ctx.dns
         ctx.options['proxy'] = host
         ctx.options['proxy_port'] = port
         ctx.options['nas_ip'] = nas_ip
         ctx.options['backup_ip'] = backup_ip
-        ctx.options['clientaddr'] = get_clientaddr(ctx.dns, nas_ip, int(ctx.options.get('mount_port', DEFAULT_TLS_MOUNT_PORT if is_ssl else DEFAULT_MOUNT_PORT)))
+        ctx.options['clientaddr'] = get_clientaddr(ctx.dns, nas_ip, mount_port)
         unmount_grace_period_sec_opt = ctx.options.get('unmount_grace_period_sec', None)
 
         tx = Tx(local_dns)
@@ -947,36 +986,83 @@ def get_old_mount_port(config_file_path):
         return DEFAULT_TLS_MOUNT_PORT if "check ssl ca-file" in content else DEFAULT_MOUNT_PORT
 
 
-def should_reuse_proxy(nas_dns, mount_port, unmount_grace_period_sec_cfg, is_ssl=False, state_file_dir=STATE_FILE_DIR):
-    try:
-        state = cpfs_nfs_common.load_state_file(state_file_dir, nas_dns)
-        if not state:
-            return False
-        unmount_grace_period_sec = int(state.get('unmount_grace_period_sec', unmount_grace_period_sec_cfg))
-        state_dns = state['nas_dns']
-        ha_proxy_terminating = False
-        if 'hp_terminating' in state:
-            logging.info('Failed to reuse proxy for [%s] because it is terminating.', nas_dns)
-            ha_proxy_terminating = True
-        if not os.path.exists(state['config_file']):
-            logging.info('Config path [%s] exists in state file, but not exist in file system.', state['config_file'])
-            return False
-        old_is_ssl = is_sslconfig(state['config_file'])
-        old_mount_port = int(get_old_mount_port(state['config_file']))
-        # Cannot reuse proxy and need to kill the running one since it's not been terminated.
-        if (is_ssl != old_is_ssl or mount_port != old_mount_port) and not ha_proxy_terminating:
-            if 'unmount_time' in state:
-                unmount_time = state['unmount_time']
-                fatal_error('Cannot mount with %s and port %s now, please wait %d seconds for the unmount to complete.' % ('tls' if is_ssl else 'non-tls', mount_port, unmount_grace_period_sec - int(time.time() - unmount_time) + 1))
-            else:
-                fatal_error('Cannot mount with %s and port %s now, no unmount_time information is found, please check your mounting state.' % ('tls' if is_ssl else 'non-tls', mount_port))
-        if nas_dns == state_dns and not ha_proxy_terminating:
-            return True
+def load_state_for_reuse_check(nas_dns, state_file_dir, retry_times=3, retry_interval_sec=5):
+    """
+    为复用判定读 state，区分"文件不存在"与"文件在但读不出来"两种 None。
+    坏读若被静默当成"从未挂载"，会拉新代理并把还活着的旧代理变成孤儿，
+    故重试后仍坏则 fail-loud：失败前先 dump 留证并删除坏文件（mount 每次读都新建
+    manager，notify_bad 的计数删除永远达不到阈值，不能依赖 watchdog 清理），
+    本次挂载仍响亮失败不产生任何泄漏，下次挂载 state 不存在即可正常 bootstrap，
+    自愈不依赖 watchdog 存活。
+    "读不出来"含两种形态，均计入重试：JSON 解析/签名校验失败（load_state_file 返回
+    None）与非 ENOENT 的 IOError（EACCES/EIO 等，StateFileManager.load_state_file 直接
+    raise，此处接住，否则绕过重试与 purge 以裸 traceback 冒泡出 main）。
+    """
+    state_path = os.path.join(state_file_dir, nas_dns)
+    for attempt in range(1, retry_times + 1):
+        read_error = None
+        try:
+            state = cpfs_nfs_common.load_state_file(state_file_dir, nas_dns)
+        except IOError as e:
+            state = None
+            read_error = e
+        if state:
+            return state
+        if not os.path.exists(state_path):
+            return None
+        if read_error is not None:
+            logging.warning('State file %s exists but read failed (attempt %d/%d): %s',
+                            state_path, attempt, retry_times, str(read_error))
         else:
-            return False
-    except Exception as e:
-        logging.exception('OS errors, just retry later: dns=%s, error=%s', nas_dns, str(e))
-        time.sleep(30)
+            logging.warning('State file %s exists but is unreadable (attempt %d/%d)',
+                            state_path, attempt, retry_times)
+        if attempt < retry_times:
+            # 最后一次尝试失败后直接 purge + fatal，不再 sleep：此处持 lock_file(dns)，
+            # 无后续重试的等待只会白白延长其它进程的锁阻塞（间隔最大可配 60s）
+            time.sleep(retry_interval_sec)
+    removed = cpfs_nfs_common.purge_corrupted_state_file(state_path)
+    if removed:
+        fatal_error('State file %s is corrupted and still unreadable after %d attempts, refusing to bootstrap '
+                    'a new proxy to avoid orphaning the running one. The corrupted file has been removed, '
+                    'please retry the mount.' % (state_path, retry_times))
+    fatal_error('State file %s is corrupted and still unreadable after %d attempts, refusing to bootstrap '
+                'a new proxy to avoid orphaning the running one. The corrupted file could not be removed; '
+                'see previous errors and check the file permissions or filesystem before retrying.'
+                % (state_path, retry_times))
+
+
+def should_reuse_proxy(nas_dns, mount_port, unmount_grace_period_sec_cfg, is_ssl=False, state_file_dir=STATE_FILE_DIR,
+                       retry_times=3, retry_interval_sec=5):
+    # 判定体的瞬态 OS 异常（读 config 的 IOError 等）不在此重试：直接穿透使挂载响亮失败（零泄漏），
+    # 重试职责收敛在 load_state_for_reuse_check 一层（state 坏读是唯一值得重试的常见瞬态面）
+    state = load_state_for_reuse_check(nas_dns, state_file_dir, retry_times, retry_interval_sec)
+    if not state:
+        return False
+    unmount_grace_period_sec = int(state.get('unmount_grace_period_sec', unmount_grace_period_sec_cfg))
+    state_dns = state['nas_dns']
+    ha_proxy_terminating = False
+    if 'hp_terminating' in state:
+        logging.info('Failed to reuse proxy for [%s] because it is terminating.', nas_dns)
+        ha_proxy_terminating = True
+    if not os.path.exists(state['config_file']):
+        logging.info('Config path [%s] exists in state file, but not exist in file system.', state['config_file'])
+        # 此处返回 False 会走全新 bootstrap 并覆盖 state。旧 state 引用的活代理可能仍在服务
+        # 既有挂载（haproxy 已将 config 加载进内存，文件删除不影响运行中的进程）：
+        # mount 侧不得杀它——孤儿只浪费资源，kill 会中断在跑 IO；回收归 watchdog 职责
+        return False
+    old_is_ssl = is_sslconfig(state['config_file'])
+    old_mount_port = int(get_old_mount_port(state['config_file']))
+    # Cannot reuse proxy and need to kill the running one since it's not been terminated.
+    if (is_ssl != old_is_ssl or mount_port != old_mount_port) and not ha_proxy_terminating:
+        if 'unmount_time' in state:
+            unmount_time = state['unmount_time']
+            fatal_error('Cannot mount with %s and port %s now, please wait %d seconds for the unmount to complete.' % ('tls' if is_ssl else 'non-tls', mount_port, unmount_grace_period_sec - int(time.time() - unmount_time) + 1))
+        else:
+            fatal_error('Cannot mount with %s and port %s now, no unmount_time information is found, please check your mounting state.' % ('tls' if is_ssl else 'non-tls', mount_port))
+    if nas_dns == state_dns and not ha_proxy_terminating:
+        return True
+    else:
+        return False
 
 
 def fix_nfs_vers_compatibility(options):
@@ -1080,7 +1166,7 @@ def mount_nfs_directly(remote, path, mountpoint, options):
         fatal_error(err.strip(), message, proc.returncode)
 
 
-def mount_tls(ctx):
+def mount_tls(ctx, resolve_available_retry_times=cpfs_nfs_common.DEFAULT_RESOLVE_AVAILABLE_RETRY_TIMES):
     logging.info('Mount tls: fs=%s, dns=%s, path=%s, mp=%s, options=%s',
                  ctx.fs_id,
                  ctx.dns,
@@ -1088,12 +1174,13 @@ def mount_tls(ctx):
                  ctx.mountpoint,
                  ctx.options)
 
-    with start_tx('Haproxy_ssl', ctx, is_ssl=True) as tx:
+    with start_tx('Haproxy_ssl', ctx, is_ssl=True,
+                  resolve_available_retry_times=resolve_available_retry_times) as tx:
         config_file, process, cmd = bootstrap_proxy(ctx.config, ctx.dns, ctx.options, is_ssl=True)
         tx.commit(config_file, process, cmd)
 
 
-def mount_nfs_proxy(ctx):
+def mount_nfs_proxy(ctx, resolve_available_retry_times=cpfs_nfs_common.DEFAULT_RESOLVE_AVAILABLE_RETRY_TIMES):
     logging.info('Mount with haproxy: fs=%s, dns=%s, path=%s, mp=%s, options=%s',
                  ctx.fs_id,
                  ctx.dns,
@@ -1101,7 +1188,8 @@ def mount_nfs_proxy(ctx):
                  ctx.mountpoint,
                  ctx.options)
 
-    with start_tx('Haproxy', ctx, is_ssl=False) as tx:
+    with start_tx('Haproxy', ctx, is_ssl=False,
+                  resolve_available_retry_times=resolve_available_retry_times) as tx:
         config_file, process, cmd = bootstrap_proxy(ctx.config, ctx.dns, ctx.options)
         tx.commit(config_file, process, cmd)
 
@@ -1117,7 +1205,12 @@ def mount_nfs_reuse_proxy(ctx, is_ssl):
 
     ctx.options['proxy_port'] = state['proxy_port']
     ctx.options['proxy'] = state['local_ip']
-    ctx.options['clientaddr'] = get_clientaddr(ctx.dns, state['nas_ip'], int(ctx.options.get('mount_port', DEFAULT_TLS_MOUNT_PORT if is_ssl else DEFAULT_MOUNT_PORT)))
+    try:
+        primary_ip, _ = cpfs_nfs_common.get_haproxy_backends(state['config_file'])
+    except (IOError, OSError, ValueError) as e:
+        fatal_error('Failed to read haproxy config {}: {}'.format(state['config_file'], str(e)))
+    mount_port = int(ctx.options.get('mount_port', DEFAULT_TLS_MOUNT_PORT if is_ssl else DEFAULT_MOUNT_PORT))
+    ctx.options['clientaddr'] = get_clientaddr(ctx.dns, primary_ip, mount_port)
 
     logging.info('Mount reuse haproxy: fs=%s, dns=%s, path=%s, mp=%s, options=%s',
                  ctx.fs_id,
@@ -1201,7 +1294,12 @@ def check_unsupported_options(options):
 # 1230 Requirement: we don't allow customer to mount a single mountpoint with tls and non-tls at the same time
 # Please make sure the check is in the same lock with mount operation, otherwise the check may be invalid
 def check_unsupported_operations(dns_name, options):
-    state = cpfs_nfs_common.load_state_file(STATE_FILE_DIR, dns_name)
+    try:
+        state = cpfs_nfs_common.load_state_file(STATE_FILE_DIR, dns_name)
+    except IOError as e:
+        state_path = os.path.join(STATE_FILE_DIR, dns_name)
+        fatal_error('State file %s could not be read: %s. The file is preserved; '
+                    'refusing to continue the mount.' % (state_path, str(e)))
     if not state: # no mount point with same dns name exists before, no need to check
         return
     if 'unmount_time' in state: # the old mount point is unmounted, no need to check
@@ -1221,6 +1319,8 @@ def main():
     cpfs_nfs_common.check_env()
 
     config = cpfs_nfs_common.read_config(CONFIG_FILE)
+    cpfs_nfs_common.configure_timeouts(config, CONFIG_SECTION)
+    configure_mount_timeouts(config)
     cpfs_nfs_common.bootstrap_logging(config, LOG_DIR, LOG_FILE, CONFIG_SECTION)
 
     # fs_id: cpfs-123456ab12-123ab
@@ -1235,15 +1335,25 @@ def main():
     ctx = MountContext(config, init_system, dns_name, fs_id, path, mountpoint, options)
     unmount_grace_period_sec = config.getint(WATCHDOG_CONFIG_SECTION, 'unmount_grace_period_sec',
                                             default=30, minvalue=10, maxvalue=600)
+    reuse_check_retry_times = config.getint(CONFIG_SECTION, 'reuse_check_retry_times',
+                                            default=3, minvalue=1, maxvalue=10)
+    reuse_check_retry_interval_sec = config.getint(CONFIG_SECTION, 'reuse_check_retry_interval_sec',
+                                                   default=5, minvalue=1, maxvalue=60)
+    resolve_available_retry_times = config.getint(
+        WATCHDOG_CONFIG_SECTION, 'resolve_available_retry_times',
+        default=cpfs_nfs_common.DEFAULT_RESOLVE_AVAILABLE_RETRY_TIMES, minvalue=1, maxvalue=10)
 
     if 'tls' in options:
         if TLS_ENABLED:
             with cpfs_nfs_common.lock_file(dns_name) as _:
                 check_unsupported_operations(dns_name, options)
-                if should_reuse_proxy(dns_name, int(options.get('mount_port', DEFAULT_TLS_MOUNT_PORT)), unmount_grace_period_sec, is_ssl=True):
+                if should_reuse_proxy(dns_name, int(options.get('mount_port', DEFAULT_TLS_MOUNT_PORT)),
+                                      unmount_grace_period_sec, is_ssl=True,
+                                      retry_times=reuse_check_retry_times,
+                                      retry_interval_sec=reuse_check_retry_interval_sec):
                     mount_nfs_reuse_proxy(ctx, is_ssl=True)
                 else:
-                    mount_tls(ctx)
+                    mount_tls(ctx, resolve_available_retry_times=resolve_available_retry_times)
         else:
             fatal_error('TLS is not supported in the current version, please contact Aliyun NAS Team')
     elif 'direct' in options:
@@ -1254,10 +1364,13 @@ def main():
     else:
         with cpfs_nfs_common.lock_file(dns_name) as _:
             check_unsupported_operations(dns_name, options)
-            if should_reuse_proxy(dns_name, int(options.get('mount_port', DEFAULT_MOUNT_PORT)), unmount_grace_period_sec):
+            if should_reuse_proxy(dns_name, int(options.get('mount_port', DEFAULT_MOUNT_PORT)),
+                                  unmount_grace_period_sec,
+                                  retry_times=reuse_check_retry_times,
+                                  retry_interval_sec=reuse_check_retry_interval_sec):
                 mount_nfs_reuse_proxy(ctx, is_ssl=False)
             else:
-                mount_nfs_proxy(ctx)
+                mount_nfs_proxy(ctx, resolve_available_retry_times=resolve_available_retry_times)
 
 
 if '__main__' == __name__:

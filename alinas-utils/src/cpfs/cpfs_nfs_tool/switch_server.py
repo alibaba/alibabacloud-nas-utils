@@ -13,10 +13,8 @@ import os
 import site
 import sys
 import re
-import subprocess
 import logging
 from collections import namedtuple
-import time
 
 PACKAGE_PATH = "/opt/aliyun/cpfs/"
 site.addsitedir(PACKAGE_PATH)
@@ -39,80 +37,32 @@ STATE_FILE_DIR = '/var/run/cpfs'
 LOCAL_DNS_PATTERN = re.compile('^(?P<mnt_id>[-0-9a-zA-Z]+).(?P<region>[-0-9a-zA-Z]+).cpfs.aliyuncs.com')
 IP_PATTERN = re.compile(r"^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$")
 
-def get_haproxy_pid(local_dns, fatal=True):
-    try:
-        # Use pgrep instead of ps -ef | grep to avoid generating and piping
-        # the full process list, which can deadlock on busy systems.
-        pattern = 'haproxy.*%s' % re.escape(local_dns)
-        return subprocess.check_output(['pgrep', '-f', pattern])
-    except:
-        if fatal:
-            fatal_error('Failed to get proxy pid: {0}'.format(local_dns))
-        else:
-            logging.warning('Failed to get proxy pid: {0}, continue'.format(local_dns))
-            return None
-
-
-def wait_for_haproxy_ready(local_dns, timeout=30):
-    deadline = time.time() + timeout 
-
-    sleep_time = 0.001
-    while time.time() < deadline:
-        pid_out = get_haproxy_pid(local_dns, fatal=False)
-        if pid_out is None:
-            time.sleep(sleep_time)
-            sleep_time *= 2
-            logging.info('wait time: {}'.format(sleep_time))
-            continue
-        try:
-            pid = int(pid_out.decode('utf-8').split('\n')[0])
-            if cpfs_nfs_common.is_hp_running(pid, local_dns):
-                return 
-        except:
-            time.sleep(sleep_time)
-            sleep_time *= 2
-            logging.info('wait time: {}'.format(sleep_time))
-    
-    fatal_error('Cannot start haproxy for {}'.format(local_dns))
-
-
-def update_alicpfs_server(local_dns, old_primary_server, old_backup_server, new_primary_server, new_backup_server, state_file_dir=STATE_FILE_DIR):
+def update_alicpfs_server(local_dns, old_primary_server, old_backup_server, new_primary_server, new_backup_server,
+                          state_file_dir=STATE_FILE_DIR):
     nfs_mounts = cpfs_nfs_common.get_current_local_nfs_mounts()
     if local_dns in nfs_mounts:
-        pid_out = get_haproxy_pid(local_dns)
-        pid = int(pid_out.decode('utf-8').split('\n')[0])
-        if cpfs_nfs_common.is_hp_running(pid, local_dns):
-            cpfs_nfs_common.update_haproxy_config_file(local_dns, old_primary_server, old_backup_server, new_primary_server, new_backup_server)
-            # update state file here:
-            state_file_mgr = cpfs_nfs_common.StateFileManager()
-            state = state_file_mgr.load_state_file(state_file_dir, local_dns)
-            state["nas_ip"] = new_primary_server
-            state["backup_ip"] = new_backup_server
-            cpfs_nfs_common.rewrite_state_file(state, state_file_dir, local_dns)
-            try:
-                cpfs_nfs_common.kill_proxy(pid)
-                wait_for_haproxy_ready(local_dns)
-                logging.info('update aliyun cpfs server success, local_dns=%s, old_primary_server=%s, old_backup_server=%s, new_primary_server=%s, new_backup_server=%s',
-                local_dns, old_primary_server, old_backup_server, new_primary_server, new_backup_server)
-            except:
-                fatal_error('Failed to kill haproxy pid {0}'.format(pid))
+        child_procs = []
+        try:
+            cpfs_nfs_common.update_haproxy_backends_and_restart(
+                child_procs, local_dns, new_primary_server, new_backup_server, state_file_dir)
+        except (RuntimeError, ValueError, IOError, OSError) as e:
+            fatal_error('Failed to update haproxy backends and restart for {}: {}'.format(local_dns, str(e)))
+        for proc in child_procs:
+            if proc.poll() is None:
+                # 代理由 state 纳管并需在 CLI 退出后继续运行；只放弃 Popen 句柄，不向实际进程发信号。
+                proc.returncode = 0
+        logging.info('update aliyun cpfs server success, local_dns=%s, old_primary_server=%s, old_backup_server=%s, '
+                     'new_primary_server=%s, new_backup_server=%s',
+                     local_dns, old_primary_server, old_backup_server, new_primary_server, new_backup_server)
     else:
         logging.warning('No mount found for "%s"', local_dns)
 
 
 
 def get_haproxy_server(local_dns, state_file_dir=STATE_FILE_DIR):
-    primary_server = ''
-    backup_server = ''
     haproxy_config_file = cpfs_nfs_common.get_haproxy_config_file_path(local_dns, state_file_dir)
     try:
-        with open(haproxy_config_file, 'r') as f:
-            for line in f:
-                if 'cpfs_primary' in line:
-                    primary_server = cpfs_nfs_common.parse_haproxy_server_host(line, 'cpfs_primary') or primary_server
-                if 'cpfs_backup' in line:
-                    backup_server = cpfs_nfs_common.parse_haproxy_server_host(line, 'cpfs_backup') or backup_server
-        return primary_server, backup_server
+        return cpfs_nfs_common.get_haproxy_backends(haproxy_config_file)
     except:
         fatal_error('Failed to get haproxy servers from config: {}'.format(haproxy_config_file))
 
@@ -182,6 +132,7 @@ def main():
     cpfs_nfs_common.check_env()
 
     config = cpfs_nfs_common.read_config(CONFIG_FILE)
+    cpfs_nfs_common.configure_timeouts(config, CONFIG_SECTION)
     cpfs_nfs_common.bootstrap_logging(config, LOG_DIR, LOG_FILE, CONFIG_SECTION)
 
     parser = argparse.ArgumentParser(

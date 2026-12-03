@@ -22,13 +22,14 @@ def _test_main(mocker, root=True):
         mocker.patch('os.geteuid', return_value=100)
 
     config = ConfigParser()
-    config.add_section(watchdog.WATCHDOG_CONFIG_SECTION)
-    config.set(watchdog.WATCHDOG_CONFIG_SECTION, 'poll_interval_sec', '10')
-    config.set(watchdog.WATCHDOG_CONFIG_SECTION, 'unmount_grace_period_sec', '20')
+    config.add_section(watchdog.CONFIG_SECTION)
+    config.set(watchdog.CONFIG_SECTION, 'poll_interval_sec', '10')
+    config.set(watchdog.CONFIG_SECTION, 'unmount_grace_period_sec', '20')
     config = cpfs_nfs_common.SafeConfig(config, None, None)
 
     parse_argument_mock = mocker.patch('watchdog.parse_arguments')
     read_config_mock = mocker.patch('cpfs_nfs_common.read_config', return_value=config)
+    configure_timeouts_mock = mocker.patch('cpfs_nfs_common.configure_timeouts')
     bootstrap_logging_mock = mocker.patch('cpfs_nfs_common.bootstrap_logging')
     check_alinas_mounts_mock = mocker.patch('watchdog.check_alinas_mounts')
     check_child_procs_mock = mocker.patch('watchdog.check_child_procs')
@@ -44,6 +45,7 @@ def _test_main(mocker, root=True):
         detector_mock.assert_called_once()
         parse_argument_mock.assert_called_once()
         read_config_mock.assert_called_once()
+        configure_timeouts_mock.assert_called_once_with(config, watchdog.CONFIG_SECTION)
         bootstrap_logging_mock.assert_called_once()
 
         check_alinas_mounts_mock.assert_called_once()

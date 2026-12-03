@@ -19,6 +19,7 @@ def test_wait_for_proxy_ready_good(mocker):
 
     mount_cpfs.wait_for_proxy_ready('a', 'b', 'c')
 
+    mk.settimeout.assert_called_once_with(mount_cpfs.cpfs_nfs_common.PROXY_CONNECT_TIMEOUT_SEC)
     mk.connect.assert_called_once()
     mk.connect.assert_called_with(('b', 'c'))
     mk.close.assert_called_once()
