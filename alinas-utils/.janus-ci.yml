@@ -1,3 +1,8 @@
 # 配置需要接入ci门禁的yml文件路径，可以放多个（相对于根目录的路径），每个对应一个CI流程
 configFiles:
  - scripts/janus-ci/release.yml
+
+# AI Code Review：配置项目文档目录后，提交CR时自动触发Janus的AI代码评审
+# 行内评论/陪审团/安全评审等特性沿用应用中心的应用级默认配置
+codeReview:
+  documentDir: docs

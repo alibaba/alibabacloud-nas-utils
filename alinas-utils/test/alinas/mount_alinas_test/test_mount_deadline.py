@@ -22,13 +22,15 @@ def completion(mocker):
     probe = mocker.patch(
         'mount_alinas.efc_process.probe_efc',
         return_value=SimpleNamespace(state=efc_process.EFC_RUNNING))
+    ctx = mount_alinas.MountContext(
+        None, 'systemd', 'server', 'fs-id', '/', '/mnt', None, {})
     mounted = mount_alinas.Mount(
         'uuid:server:/', '/mnt', 'fuse.aliyun-alinas-efc', '', '0', '0')
     return SimpleNamespace(
         clock=clock, sleep=sleep, mounts=mounts, protocol=protocol,
-        probe=probe, mounted=mounted,
+        probe=probe, ctx=ctx, mounted=mounted,
         run=lambda timeout: mount_alinas.wait_mount_completed(
-            'uuid', 'server:/', timeout))
+            ctx, 'uuid', 'server:/', timeout))
 
 
 @pytest.mark.parametrize('timeout', [0, -1])

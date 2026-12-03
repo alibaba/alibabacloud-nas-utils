@@ -197,7 +197,7 @@ def get_version():
     global VERSION
 
     if VERSION == 'unknown':
-        command = "yum list --installed aliyun-alinas-utils | grep aliyun-alinas | awk '{ print $2 }'"
+        command = "LC_ALL=C yum list --installed aliyun-alinas-utils | grep aliyun-alinas | awk '{ print $2 }'"
         try:
             returncode, stdout, _ = cpfs_nfs_common.run_command_with_timeout(
                 command, cpfs_nfs_common.VERSION_QUERY_TIMEOUT_SEC, shell=True)
@@ -1144,7 +1144,6 @@ def get_mount_cmd(options):
         return '/sbin/mount.nfs4'
     else:
         fatal_error('Option vers is wrong: use vers=3 or vers=4.1')
-
 
 def mount_nfs_directly(remote, path, mountpoint, options):
     mount_path = '%s:%s' % (remote, path)

@@ -188,7 +188,7 @@ def get_memory_usage(mountpoint):
     # trigger memory usage
     os.listdir(mountpoint)
     uuid = get_mount_uuid(mountpoint)
-    stat_path = os.path.join(mount_alinas.CGROUP_DIR, uuid, 'memory.stat')
+    stat_path = os.path.join(mount_alinas.OLD_CGROUP_DIR_EFC, uuid, 'memory.stat')
     rss = None
     with open(stat_path, 'r') as f:
         for line in f.readlines():
@@ -941,7 +941,7 @@ def test_memory_limit_exceeded_with_cgroup(mocker, server, testdir):
         ensure_mount_ok(ctx)
         opid = get_efc_pid(ctx.mountpoint, False)
         uuid = get_mount_uuid(ctx.mountpoint)
-        limit_path = os.path.join(mount_alinas.CGROUP_DIR, uuid, mount_alinas.CGROUP_LIMIT_FILE)
+        limit_path = os.path.join(mount_alinas.OLD_CGROUP_DIR_EFC, uuid, mount_alinas.CGROUP_LIMIT_FILE)
         with open(limit_path, 'w') as f:
             f.write(str(MEM_LIMIT))
         mem = get_memory_usage(ctx.mountpoint)
@@ -1106,7 +1106,7 @@ def test_watchdog_clear(mocker, server, testdir):
 
     residual = {'shm', 'cgroup', 'state'}
     shm = [os.path.join('/dev/shm', '{}_{}'.format(fmt, uuid)) for fmt in ('file', 'journal', 'page', 'volume')]
-    cgroup = os.path.join(mount_alinas.CGROUP_DIR, uuid)
+    cgroup = os.path.join(mount_alinas.OLD_CGROUP_DIR_EFC, uuid)
     state = [os.path.join(mount_alinas.STATE_FILE_DIR, file) for file in
                     ('eac-' + uuid, mount_alinas.UNAS_MOUNT_LOCK_PREFIX + uuid)]
     config = mount_alinas.read_config()

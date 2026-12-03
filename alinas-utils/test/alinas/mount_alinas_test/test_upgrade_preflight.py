@@ -29,6 +29,8 @@ def upgrade(mocker, tmpdir):
     mocker.patch('mount_alinas.load_unas_state_file', return_value={'mountcmd': 'mount-cmd'})
     mocker.patch('mount_alinas.get_unas_internal_info', return_value='info')
     mocker.patch('mount_alinas.create_unas_mount_dir')
+    mocker.patch('mount_alinas.sync_global_apsara_log_conf')
+    mocker.patch('mount_alinas.add_slice', return_value='mount-cmd')
     mocker.patch('mount_alinas.get_unas_mount_file_path', return_value=('dir', 'log', 'vsc-log'))
     mocker.patch('mount_alinas.gen_unas_mount_cmd', return_value='mount-cmd')
     mocker.patch('mount_alinas.write_unas_state_file')
@@ -152,7 +154,7 @@ def test_retry_time_is_deducted_from_command_and_post_start_budgets(upgrade):
 
     assert u.execute.call_args[0][1] == pytest.approx(119.9)
     assert u.readiness.call_args[1]['timeout'] == pytest.approx(112.9)
-    assert u.mounted.call_args[0][2] == pytest.approx(110.9)
+    assert u.mounted.call_args[0][3] == pytest.approx(110.9)
 
 
 def test_unknown_retry_does_not_accept_unchanged_post_upgrade_owner(upgrade):
@@ -197,7 +199,7 @@ def test_upgrade_budget_exhausted_still_validates_owner_and_mount(
         u.cgroup.assert_not_called()
 
     if owner_changed:
-        u.mounted.assert_called_once_with('uuid', 'server:/', 0.0)
+        u.mounted.assert_called_once_with(u.ctx, 'uuid', 'server:/', 0.0)
         mounts.assert_called_once_with(mount_alinas.MOUNT_TYPE_EFC)
     else:
         # An existing mount record never substitutes for a new upgrade owner.

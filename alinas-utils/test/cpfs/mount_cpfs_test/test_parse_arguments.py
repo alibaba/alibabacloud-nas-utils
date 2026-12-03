@@ -50,7 +50,7 @@ def test_get_version_uses_timeout(mocker):
 
     assert mount_cpfs.get_version() == '1.2.3'
     run_mock.assert_called_once_with(
-        "yum list --installed aliyun-alinas-utils | grep aliyun-alinas | awk '{ print $2 }'",
+        "LC_ALL=C yum list --installed aliyun-alinas-utils | grep aliyun-alinas | awk '{ print $2 }'",
         mount_cpfs.cpfs_nfs_common.VERSION_QUERY_TIMEOUT_SEC, shell=True)
 
 

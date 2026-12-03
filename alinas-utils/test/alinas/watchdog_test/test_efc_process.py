@@ -564,6 +564,7 @@ def test_restart_rechecks_and_verifies_new_owner(mocker):
         'watchdog.efc_process.probe_efc',
         side_effect=[dead, running],
     )
+    mocker.patch('watchdog.add_slice', return_value='mount-cmd')
     add_cgroup = mocker.patch('watchdog.add_cgroup_limit')
     mocker.patch('watchdog.get_current_unas_mounts', return_value=[
         watchdog.Mount('uuid:server:/', '/mnt', 'fuse.aliyun-alinas-efc', '', '0', '0')])
@@ -615,6 +616,7 @@ def test_restart_requires_running_owner_after_command(mocker):
         'watchdog.efc_process.probe_efc', return_value=dead)
     readiness = mocker.patch(
         'watchdog.efc_process.wait_efc_readiness', return_value=dead)
+    mocker.patch('watchdog.add_slice', return_value='mount-cmd')
     mocker.patch('watchdog.get_current_unas_mounts', return_value=[
         watchdog.Mount('uuid:server:/', '/mnt', 'fuse.aliyun-alinas-efc', '', '0', '0')])
     runner = mocker.Mock(return_value=(0, '', ''))
@@ -702,6 +704,7 @@ def test_real_launcher_with_crashed_lock_owner_emits_failure_log(mocker, tmpdir,
     mocker.patch('watchdog.EFC_WORKSPACE_DIR', str(tmpdir))
     mocker.patch('watchdog.get_current_unas_mounts', return_value=[watchdog.Mount(
         'uuid:server:/', '/mnt', 'fuse.aliyun-alinas-efc', '', '0', '0')])
+    mocker.patch('watchdog.add_slice', return_value=command)
     cgroup = mocker.patch('watchdog.add_cgroup_limit')
     wait = mocker.patch('watchdog.efc_process.wait_efc_readiness')
 

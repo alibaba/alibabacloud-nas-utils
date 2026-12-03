@@ -187,6 +187,7 @@ def test_restart_unas_process(mocker, tmpdir):
     running = _efc_probe(efc_process.EFC_RUNNING)
     mocker.patch(
         'watchdog.efc_process.probe_efc', side_effect=[dead, running])
+    mocker.patch('watchdog.add_slice', return_value='mount_cmd_test')
     mocker.patch('watchdog.add_cgroup_limit')
     mocker.patch('watchdog.get_current_unas_mounts', return_value=[
         watchdog.Mount('mount_uuid_test:server:/', 'mount_point_test',

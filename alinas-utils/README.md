@@ -99,6 +99,20 @@ $ git lfs pull
 | vers | The protocol version of the NFS file system.  <lu><li> vers=3: uses NFSv3 to mount the file system </li><li> vers=4: uses NFSv4.0 to mount the file system </li></lu>|
 | tls | Enables TLS. |
 
+   **Note**
+
+   Mount options are separated with commas (`,`). If an option value itself contains commas, wrap the value in double quotes,
+   otherwise the value is split into several options. Keep in mind that the shell strips off one layer of quotes, so an extra
+   layer of quoting is required on the command line, while a single pair of double quotes is enough in `/etc/fstab`:
+
+   ```plaintext
+   # command line: the outer single quotes keep the double quotes from being stripped by the shell
+   sudo mount -t alinas -o 'tls,vers=3,tls_ciphers="AES256-GCM-SHA384,AES128-GCM-SHA256"' file-system-id.region.nas.aliyuncs.com:/ /mnt
+
+   # /etc/fstab: no shell is involved, a single pair of double quotes is enough
+   file-system-id.region.nas.aliyuncs.com:/ /mnt alinas tls,vers=3,tls_ciphers="AES256-GCM-SHA384,AES128-GCM-SHA256" 0 0
+   ```
+
 ### mount.cpfs-nfs
 
    ```shell
@@ -134,3 +148,4 @@ default. When using such a Linux version, mounting an alinas file system using T
 ## License Summary
 
 This code is made available under the MIT license.
+

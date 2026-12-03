@@ -7,7 +7,7 @@
 # the License.
 #
 
-from watchdog import add_cgroup_limit, clean_up_cgroup_workspace, CGROUP_DIR, CGROUP_PROCS_FILE,\
+from watchdog import add_cgroup_limit, clean_up_cgroup_workspace, OLD_CGROUP_DIR_EFC, CGROUP_PROCS_FILE,\
         CGROUP_LIMIT_FILE, CGROUP_SWAP_CONTROL_FILE, CGROUP_OOM_CONTROL_FILE
 
 import pytest
@@ -31,7 +31,8 @@ def assert_result(file_path, val):
 def test_add_cgroup_limit(mocker, tmpdir):
     pid = os.getpid()
     mocker.patch('os.popen', return_value=PIDContainer(''))
-    dir_path = str(tmpdir.mkdir(UUID))
+    scope_name = 'efc-daemon-%s-123.scope' % UUID
+    dir_path = str(tmpdir.mkdir(scope_name))
     add_cgroup_limit('', UUID, str(tmpdir), efc_pid=pid)
 
     procs_path = os.path.join(dir_path, CGROUP_PROCS_FILE)

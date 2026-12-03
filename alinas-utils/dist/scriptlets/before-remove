@@ -16,5 +16,7 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
             systemctl stop aliyun-alinas-mount-watchdog.service &> /dev/null || true
         fi
         /usr/bin/env python3 /opt/aliyun/alinas/process_probe.py kill-exe /usr/local/nas-agent/nas-agent || true
+        systemctl --no-reload disable system-efc.slice
+        systemctl stop system-efc.slice
     fi
 fi

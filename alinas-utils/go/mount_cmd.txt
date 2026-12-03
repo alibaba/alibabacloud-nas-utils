@@ -1,0 +1,1 @@
+./mount.alinas testap-ram.97ed648b5b-ygw12.cn-zhangjiakou.nas.aliyuncs.com:/ /mnt/test -o tls,vers=3,ram,accesspoint=testap-ram,access_key_id=,access_key_secret=

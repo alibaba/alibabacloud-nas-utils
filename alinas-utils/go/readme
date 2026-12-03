@@ -1,0 +1,19 @@
+# 编译 mount.alinas
+
+cd go && ./build.sh
+
+# 手动编译（等价于 build.sh）
+
+cd go && CGO_ENABLED=0 go build -ldflags "-s -w" -o mount.alinas ./cmd/mount.alinas
+
+# 编译证书调试工具 certdump
+
+cd go && go build -o /tmp/certdump ./cmd/certdump
+
+# 运行 certdump 生成证书并用 openssl 查看
+
+cd /tmp && /tmp/certdump && openssl x509 -text -noout -in certificate.pem
+
+# 运行测试
+
+cd go && go test ./... -count=1

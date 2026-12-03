@@ -15,6 +15,54 @@ TAR_CMD="tar cvf aliyun-alinas-utils-${TAG}.tar ${PATH_LIST} ${CHECKSUM_LIST} up
 rm -rf $PKG_PATH
 mkdir -p $PKG_PATH
 
+# 预展开：下面的循环只认"单文件 -> 单路径"的 install 行，而 ARMS 用了通配符源
+# （*.whl）和目录目标；先把这类行展开成逐文件普通行（basename 不重复），其余原样保留。
+EXPANDED_SPEC=$(mktemp)
+trap 'rm -f "$EXPANDED_SPEC"' EXIT
+while IFS= read -r line; do
+	if [[ ${line} != install* ]]; then
+		echo "$line" >> "$EXPANDED_SPEC"
+		continue
+	fi
+	line="${line//%{_builddir\}/.}"
+	line="${line//%{buildsubdir\}/build/${BUILD_MODE}}"
+	line="${line//%{buildmode\}/${BUILD_MODE}}"
+	line="${line//%{_topdir\}/.}"
+	line="${line//SPECS/dist}"
+	line="${line//%{buildroot\}/}"
+	line="${line//%{name\}/}"
+	line="${line//%{arch\}/${ARCH}}"
+	line="${line//%{_sysconfdir\}//etc}"
+	line="${line//%{_unitdir\}//usr/lib/systemd/system}"
+	src=$(echo "$line" | awk '{print $5}')
+	dst=$(echo "$line" | awk '{print $6}')
+	mod=$(echo "$line" | awk '{print $4}')
+	case "$src" in
+	*\**)
+		matched=0
+		for f in $src; do
+			[ -f "$f" ] || continue
+			matched=1
+			echo "install -p -m $mod $f ${dst%/}/$(basename "$f")" >> "$EXPANDED_SPEC"
+		done
+		if [ $matched = 0 ]; then
+			echo "ERROR: no file matches $src"
+			exit 1
+		fi
+		;;
+	*)
+		case "$dst" in
+		*/)
+			echo "install -p -m $mod $src ${dst%/}/$(basename "$src")" >> "$EXPANDED_SPEC"
+			;;
+		*)
+			echo "$line" >> "$EXPANDED_SPEC"
+			;;
+		esac
+		;;
+	esac
+done < ${RPM_SPEC}
+
 while IFS= read -r line; do
 	if [[ ${line} != install* ]]; then
 		continue
@@ -51,7 +99,7 @@ while IFS= read -r line; do
 	fi
 	echo ${install_path} >> ${PKG_PATH}/${PATH_LIST}
 	md5sum ${local_path} | awk '{print $1}' >> ${PKG_PATH}/${CHECKSUM_LIST}
-done < ${RPM_SPEC}
+done < "${EXPANDED_SPEC}"
 
 cp dist/upgrade-tool $PKG_PATH
 echo meta/upgrade-tool >> ${PKG_PATH}/${PATH_LIST}

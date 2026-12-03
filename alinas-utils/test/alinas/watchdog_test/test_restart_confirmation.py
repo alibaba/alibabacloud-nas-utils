@@ -46,6 +46,7 @@ def recovery(mocker, tmpdir):
     mocker.patch('watchdog.update_monitor_metrics')
     mocker.patch('watchdog.check_unas_process_mem')
     rewrite = mocker.patch('watchdog.rewrite_state_file')
+    mocker.patch('watchdog.add_slice', return_value='mount-cmd')
     runner = mocker.patch('watchdog._run_restart_command', return_value=(0, '', ''))
     owner = mocker.patch('watchdog.efc_process.probe_efc', return_value=probe(efc_process.EFC_DEAD))
     cgroup = mocker.patch('watchdog.add_cgroup_limit')
@@ -214,6 +215,7 @@ def test_success_log_preserves_legacy_case_fields_and_actual_command(
         recovery, mocker, caplog, returncode, delayed):
     r = recovery
     caplog.set_level(logging.INFO)
+    mocker.patch('watchdog.add_slice', return_value='systemd-run actual-mount-cmd')
     r.runner.return_value = (returncode, '', '')
     r.probe.side_effect = [probe(efc_process.EFC_DEAD), probe(
         efc_process.EFC_DEAD if delayed else efc_process.EFC_RUNNING)]
@@ -226,7 +228,7 @@ def test_success_log_preserves_legacy_case_fields_and_actual_command(
     watchdog.check_unas_mounts(r.wd)
 
     assert messages(caplog, 'Remount ') == [(logging.INFO,
-        'Remount server:/ at /mnt, uuid:uuid Successfully, mount-cmd')]
+        'Remount server:/ at /mnt, uuid:uuid Successfully, systemd-run actual-mount-cmd')]
     assert not watchdog._restart_log_contexts
     if not delayed:
         # The owner is confirmed even if the launcher returned nonzero.

@@ -1,0 +1,46 @@
+---
+# CD 专用构建配置，仅供 CD 平台的每日定时任务取最新产物做回归测试使用。
+# 通过构建任务的 configName 指定为 .cd.fw.yml 生效；生产出包走 .fw.yml，不受影响。
+#
+# 与 .fw.yml 的唯一差别：本配置向构建脚本传入 BUILD_UNIQUE_ID（构建实例号），
+# 追加到 rpm/deb/tar 版本号末尾，使同一 commit 的多次构建产物名唯一。
+# Makefile 与 build-deb.sh 里 BUILD_UNIQUE_ID 默认为空，生产出包与今天完全一致；
+# 只有 CD 从这里传值。也就是说 CD 产物与同 commit 的生产产物代码完全一致，只是
+# 文件名多了一段实例号用于区分不同批次的构建。
+#
+# 为什么需要这段标识：定时任务每天构建同一个分支，分支没有新提交时就会拿到同一个
+# commit，而产物名只由 VERSION + commit 时间戳 + commit id 拼成，于是与之前已成功
+# 构建过的产物同名，被 Verbase 以 501 Duplicated targets 拒绝登记（去重键是文件名，
+# 与构建任务、分支均无关，克隆任务也不会得到独立命名空间）。追加实例号后每次构建
+# 产物名唯一，定时任务不再因此失败。
+#
+# 标识追加在末尾（commit id 之后）：这样 release 保持单调递增，CD 产物不会被 rpm
+# 判定为同 commit 生产产物的降级版本。
+#
+# 注意：本配置产出的包只用于 CD 测试，不作为正式发布物；对外发布仍以 .fw.yml 为准。
+#
+# 维护提醒：YAML 无 include 机制，下面的 artifacts 段是从 .fw.yml 复制的。
+# 新增/调整 dist 变体（如 al9）时两份都要同步改，否则 CD 会静默少产物。
+version: 1.0
+name: alinas-utils-rpm
+
+machine:
+  standard:
+    7u2_docker_cache:
+      - default
+
+scripts:
+  - rm -rf build
+  # BUILD_UNIQUE_ID = 构建实例号；优先环境变量 $FW_BUILD_NUMBER，取不到再回退到模板替换。
+  - BUILD_UNIQUE_ID="${FW_BUILD_NUMBER:-}"; [ -n "$BUILD_UNIQUE_ID" ] || BUILD_UNIQUE_ID=$(echo "{{FW_BUILD_NUMBER}}" | tr -dc 0-9); echo "BUILD_UNIQUE_ID=$BUILD_UNIQUE_ID"; make all BUILD_UNIQUE_ID="$BUILD_UNIQUE_ID"
+
+artifacts:
+  rpms:
+    alinas-utils-generic: build/aliyun-alinas-utils.*.generic.x86_64.rpm
+    alinas-utils-al8: build/aliyun-alinas-utils.*.al8.x86_64.rpm
+    alinas-utils-el7: build/aliyun-alinas-utils.*.el7.x86_64.rpm
+    alinas-utils-el8: build/aliyun-alinas-utils.*.el8.x86_64.rpm
+    alinas-utils-lp15: build/aliyun-alinas-utils.*.lp15.x86_64.rpm
+    alinas-utils-deb: build/aliyun-alinas-utils.*.x86_64.deb
+  packages:
+    - build/aliyun-alinas-utils-.*.tar

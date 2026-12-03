@@ -1,0 +1,14 @@
+#!/bin/bash
+set -euo pipefail
+
+KEY_FILE="/etc/aliyun/alinas/privateKey.pem"
+
+if [ -f "$KEY_FILE" ]; then
+    echo "Private key already exists at $KEY_FILE, skipping."
+    exit 0
+fi
+
+mkdir -p "$(dirname "$KEY_FILE")"
+openssl genpkey -algorithm RSA -out "$KEY_FILE" -pkeyopt rsa_keygen_bits:3072
+chmod 400 "$KEY_FILE"
+echo "Private key generated at $KEY_FILE"

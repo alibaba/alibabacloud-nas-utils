@@ -9,6 +9,20 @@
 # the License.
 #
 
+# ===== ARMS bootstrap: must run before all other imports so that =====
+# ===== auto instrumentation can patch libraries at import time.  =====
+# Shared impl in arms_bootstrap.py; only stdlib + that module may be imported here.
+import sys
+
+sys.path.insert(0, '/opt/aliyun/alinas')
+try:
+    from arms_bootstrap import bootstrap_arms as _bootstrap_arms
+    _ARMS_BOOTSTRAP_MSG = _bootstrap_arms()
+except BaseException as _arms_e:
+    # Module missing/broken must never break watchdog startup; BaseException
+    # also catches SystemExit/KeyboardInterrupt raised by agent code.
+    _ARMS_BOOTSTRAP_MSG = ('warning', 'ARMS bootstrap unavailable: %s' % _arms_e)
+
 import base64
 import concurrent.futures
 import errno
@@ -104,9 +118,12 @@ UNAS_SHM_DADI_CAPACITY_DEFAULT = 0
 
 CMDUTIL_BIN_NAME = 'aliyun-alinas-efc-cmd'
 CMDUTIL_BIN_PATH = '/usr/bin/%s' % CMDUTIL_BIN_NAME
+CMDUTIL_LOG_CONF_PATH = '/etc/aliyun/alinas/log_conf.efc-cmd.json'
 
-CGROUP_DIR = '/sys/fs/cgroup/memory/efc'
-OLD_CGROUP_DIR = '/sys/fs/cgroup/memory/eac'
+OLD_CGROUP_DIR_EFC = '/sys/fs/cgroup/memory/efc'
+OLD_CGROUP_DIR_EAC = '/sys/fs/cgroup/memory/eac'
+SLICE_BASE_NAME = 'system-efc.slice'
+CGROUP_DIR = '/sys/fs/cgroup/memory/system.slice/system-efc.slice'
 CGROUP_LIMIT_FILE = 'memory.limit_in_bytes'
 CGROUP_PROCS_FILE = 'cgroup.procs'
 CGROUP_SWAP_CONTROL_FILE = 'memory.swappiness'
@@ -115,6 +132,7 @@ CGROUP_MEM_STAT_FILE = 'memory.stat'
 CGROUP_BASE_MEMORY_LIMIT_SIZE = 30 * 1024 * 1024 * 1024 # not contain share memory
 URING_MEMORY_LIMIT_SIZE = 15 * 1024 * 1024 * 1024
 CGROUP_MEMORY_LIMIT_RATIO = 1 # percent of total memory
+PRECHECK_CONFIG_TIMEOUT = 15 # seconds
 
 STATE_FILE_DIR = '/var/run/alinas'
 EFC_WORKSPACE_DIR = '/var/run/efc'
@@ -177,6 +195,10 @@ NOT_AFTER_HOURS = 3
 DATE_ONLY_FORMAT = "%Y%m%d"
 SIGV4_DATETIME_FORMAT = "%Y%m%dT%H%M%SZ"
 CERT_DATETIME_FORMAT = "%y%m%d%H%M%SZ"
+
+# ID token-only mode: sentinel accessKeyId + placeholder signature
+TOKEN_ONLY_AK_SENTINEL = 'ALINAS_ID_TOKEN'
+TOKEN_ONLY_SIGNATURE_HEX = 'f' * 64
 
 # unas configuration
 SESSMGR_LOCK = 'sessmgr.lock'
@@ -249,7 +271,7 @@ UnasState = namedtuple('UnasState', ['mountuuid', 'mountpoint', 'mountpath', 'mo
 
 POD_UID_PATTERN = re.compile('^[0-9a-z]{8}-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{12}$')
 NAS_AGENT_MOUNTPOINT_PATTERNS = {
-    'cpfs': re.compile(r'(?P<fsid>[0-9a-z]+-[0-9a-z]+)[-0-9a-z]+\.(?P<region>[-0-9a-z]+)\.cpfs\.\w+\.com'),
+    'cpfs': re.compile(r'(?P<fsid>[0-9a-z]+-[0-9a-z]+)[-0-9a-z]+\.(?P<region>[-0-9a-z]+)\.cpfs\.(?:\w+\.)?com'),
     'extreme': re.compile(r'(?P<fsid>[0-9a-z]+)[-0-9a-z]+\.(?P<region>[-0-9a-z]+)\.extreme\.nas\.aliyuncs\.com'),
     'hybrid': re.compile(r'(?P<fsid>[0-9a-z]+)[-0-9a-z]+\.(?P<region>[-0-9a-z]+)\.nas\.aliyuncs\.com'),
     'tls': re.compile(r'alinas-(?P<fsid>[-0-9a-z]+(?:\.[-0-9a-z]+)?)-[-0-9a-z]+\.(?P<region>[-0-9a-z]+)\.tls\..*'),
@@ -339,10 +361,10 @@ def get_version():
     if VERSION == 'unknown':
         cmd = ''
         system_id, _ = get_system_release_id()
-        if 'ubuntu' in system_id:
-            cmd = "dpkg -l | grep aliyun-alinas | awk '{ print $3 }'"
+        if 'ubuntu' in system_id or 'debian' in system_id:
+            cmd = "dpkg-query -W -f='${Version}' aliyun-alinas-utils"
         else:
-            cmd = "yum list installed aliyun-alinas-utils | grep aliyun-alinas | awk '{ print $2 }'"
+            cmd = "rpm -q --qf '%{VERSION}-%{RELEASE}' aliyun-alinas-utils"
         errcode, stdmsg, errmsg = exec_cmd_in_subprocess(cmd)
 
         if errcode == 0 and stdmsg:
@@ -353,16 +375,55 @@ def get_version():
 def unas_state_file_name(mount_uuid):
     return "eac-" + mount_uuid
 
+# EFC upgrade 或 failover 期间 socket 状态不同步导致的 curl 或 cli 失败，可以短时间内降级为 info 日志
+# rc = 7: CURLE_COULDNT_CONNECT, rc = 251: EFC CLI -EIO
+EFC_MONITOR_SOCK_RE = re.compile(r'/var/run/efc/[^\s\'"]+\.monitor\.sock')
+EFC_MONITOR_TRANSIENT_RCS = (7, 251)
+EFC_MONITOR_TRANSIENT_GRACE_SECONDS = 60
+_efc_monitor_first_failure_ts = {}
+
+def _is_efc_monitor_transient_failure(command, rc):
+    if rc not in EFC_MONITOR_TRANSIENT_RCS:
+        return False
+    if not EFC_MONITOR_SOCK_RE.search(command):
+        return False
+    return ('curl ' in command) or ('aliyun-alinas-efc-cli' in command)
+
+def _log_execute_failure(command, rc):
+    # 命中 EFC monitor.sock 错误模式，宽限期内降为 info，超过宽限期需恢复为 ERROR
+    if _is_efc_monitor_transient_failure(command, rc):
+        m = EFC_MONITOR_SOCK_RE.search(command)
+        sock = m.group(0)
+        now = time.time()
+        first_ts = _efc_monitor_first_failure_ts.setdefault(sock, now)
+        elapsed = now - first_ts
+        if elapsed <= EFC_MONITOR_TRANSIENT_GRACE_SECONDS:
+            logging.info('Skip logging error due to possible efc restart, command "%s", rc %d', command, rc)
+            return
+    logging.error('Fail to execute %s, rc %d', command, rc)
+
+def _clear_efc_monitor_failure(command):
+    m = EFC_MONITOR_SOCK_RE.search(command)
+    if m:
+        _efc_monitor_first_failure_ts.pop(m.group(0), None)
+
 def execute_with_timeout(command, timeout, ignore_error=False):
-    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True, executable='/bin/bash', env=binary_path_env())
-    timer = threading.Timer(timeout, lambda process: process.kill(), [proc])
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True, executable='/bin/bash', env=binary_path_env(), start_new_session=True)
+    def kill_proc_group(process):
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    timer = threading.Timer(timeout, kill_proc_group, [proc])
     try:
         timer.start()
         stdout, stderr = proc.communicate()
         exe_time = datetime.now()
         stdout, stderr = stdout.decode('utf-8'), stderr.decode('utf-8')
-        if proc.returncode != 0 and not ignore_error:
-            logging.error('Fail to execute %s, rc %d', command, proc.returncode)
+        if proc.returncode == 0:
+            _clear_efc_monitor_failure(command)
+        elif not ignore_error:
+            _log_execute_failure(command, proc.returncode)
         return exe_time, proc.returncode, stdout, stderr
     except Exception as e:
         if not ignore_error:
@@ -426,7 +487,7 @@ def bootstrap_logging(config, log_dir=LOG_DIR):
         handler = RotatingFileHandler(os.path.join(log_dir, LOG_FILE), maxBytes=max_bytes, backupCount=file_count)
     else:
         handler = StreamHandler()
-    handler.setFormatter(logging.Formatter(fmt='%(asctime)s - %(levelname)s - %(lineno)d - %(message)s'))
+    handler.setFormatter(logging.Formatter(fmt='%(asctime)s - %(levelname)s - %(process)d - %(lineno)d - %(message)s'))
 
     logger = logging.getLogger()
     logger.setLevel(level)
@@ -1203,7 +1264,7 @@ def parse_val_from_kvstr(kvstr, key, default_val):
 
 def get_unas_mem_limit(mount_options):
     server = parse_val_from_kvstr(mount_options, 'server', '').split(':')[0]
-    if server.endswith('.cpfs.aliyuncs.com') or '.oss-' in server:
+    if server.endswith('.cpfs.aliyuncs.com') or server.endswith('.cpfs.com') or '.oss-' in server:
         limit_size = sys.maxsize
     else:
         limit_size = CGROUP_BASE_MEMORY_LIMIT_SIZE
@@ -1230,10 +1291,33 @@ def add_cgroup_limit(mount_cmd, mount_uuid, cgroup_dir=CGROUP_DIR, efc_pid=None)
             logging.info("/sys/fs/cgroup/memory mounts as read-only filesystem, skip add %s into cgroup limit" % mount_uuid)
             return
 
-        if not os.path.exists(cgroup_dir):
-            os.makedirs(cgroup_dir, exist_ok=True)
-
-        dir_path = os.path.join(cgroup_dir, mount_uuid)
+        # Try to find scope cgroup path with pattern matching
+        # Pattern: efc-daemon-{uuid}-*.scope
+        dir_path = None
+        try:
+            if os.path.exists(cgroup_dir):
+                matching_dirs = []
+                for entry in os.listdir(cgroup_dir):
+                    if entry.startswith(f'efc-daemon-{mount_uuid}-') and entry.endswith('.scope'):
+                        full_path = os.path.join(cgroup_dir, entry)
+                        if os.path.isdir(full_path):
+                            matching_dirs.append(full_path)
+                
+                if matching_dirs:
+                    # Use the most recent one (sorted by name, timestamp is in the name)
+                    matching_dirs.sort()
+                    dir_path = matching_dirs[-1]
+                    logging.info("Found scope cgroup path: %s" % dir_path)
+        except Exception as e:
+            logging.warning("Failed to find scope cgroup path: %s" % str(e))
+        
+        # Fallback to OLD_CGROUP_DIR_EFC if scope path not found
+        if not dir_path:
+            logging.warning("Scope cgroup path not found for uuid %s, fallback to legacy path" % mount_uuid)
+            if not os.path.exists(OLD_CGROUP_DIR_EFC):
+                os.makedirs(OLD_CGROUP_DIR_EFC, exist_ok=True)
+            dir_path = os.path.join(OLD_CGROUP_DIR_EFC, mount_uuid)
+        
         if not os.path.exists(dir_path):
             os.makedirs(dir_path, exist_ok=True)
 
@@ -1273,6 +1357,43 @@ def add_cgroup_limit(mount_cmd, mount_uuid, cgroup_dir=CGROUP_DIR, efc_pid=None)
 
     except Exception as e:
         logging.warning('add cgroup memory limit failed, uuid %s, %s, failure ignored' % (mount_uuid, str(e)))
+
+def get_init_system_by_comm(comm_file='/proc/1/comm'):
+    init_system = 'unknown'
+
+    try:
+        with open(comm_file) as f:
+            init_system = f.read().strip()
+    except IOError:
+        logging.warning('Unable to read %s', comm_file)
+
+    return init_system
+
+
+def get_init_system(comm_file='/proc/1/comm'):
+    if os.path.exists(comm_file):
+        init_system = get_init_system_by_comm(comm_file)
+    else:
+        # for low version kernels
+        init_system = 'init'
+
+    logging.debug('Identified init system: %s', init_system)
+    return init_system
+        
+def add_slice(mount_cmd, uuid):
+    init_system = get_init_system()
+    if init_system != 'systemd':
+        return mount_cmd
+
+    # If mount_cmd already starts with systemd-run, return directly, for upgrade
+    if mount_cmd.startswith('systemd-run'):
+        return mount_cmd
+    
+    # Use system-efc.slice directly with timestamped unit name
+    timestamp = int(time.time())
+    mount_cmd = f'systemd-run --unit=efc-daemon-{uuid}-{timestamp} --scope --slice={SLICE_BASE_NAME} {mount_cmd}'
+
+    return mount_cmd
 
 # Record the first time a specific UUID/PID/starttime/inode combination was
 # observed as a zombie lock owner.
@@ -1351,6 +1472,7 @@ def try_remove_efc_lock_when_zombie(mount_uuid, probe=None, now=None):
         logging.error('try_remove_efc_lock_when_zombie error:%s', error,
                       exc_info=True)
         return efc_process.DETACH_ERROR
+
 
 def _run_restart_command(command, timeout=UNAS_RESTART_TIMEOUT,
                          temp_dir='/var/run'):
@@ -1450,17 +1572,17 @@ def restart_unas_process(unas_state, state_file_dir=STATE_FILE_DIR,
                 mount_uuid, current_probe.state, current_probe.reason)
             return False
 
-        mount_cmd = unas_state.mountcmd
+        mount_cmd_with_slice = add_slice(unas_state.mountcmd, mount_uuid)
         mount_point = unas_state.mountpoint
         command_runner = runner or _run_restart_command
         previous_log = (_restart_log_contexts.get(mount_uuid, {})
                         if mount_uuid in restart_attempt_times else {})
         unconfirmed_attempts = previous_log.get('unconfirmed_attempts', 0) + 1
         _restart_log_contexts[mount_uuid] = {
-            'command': mount_cmd,
+            'command': mount_cmd_with_slice,
             'unconfirmed_attempts': unconfirmed_attempts,
         }
-        errcode, _, errmsg = command_runner(mount_cmd, UNAS_RESTART_TIMEOUT)
+        errcode, _, errmsg = command_runner(mount_cmd_with_slice, UNAS_RESTART_TIMEOUT)
         logging.info('EFC restart command completed, uuid:%s returncode=%d',
                      mount_uuid, errcode)
         # The daemon may not own its lock yet when the launcher returns.
@@ -1505,7 +1627,20 @@ def restart_unas_process(unas_state, state_file_dir=STATE_FILE_DIR,
         with restart_guard:
             restart_in_progress.discard(mount_uuid)
 
-PAGE_SIZE = 4096
+# fallback value used when the page size can not be fetched from system
+DEFAULT_PAGE_SIZE = 4096
+
+def get_page_size():
+    """Get memory page size from system, fallback to DEFAULT_PAGE_SIZE if unavailable."""
+    try:
+        page_size = os.sysconf('SC_PAGE_SIZE')
+        if page_size and page_size > 0:
+            return page_size
+    except (ValueError, OSError, AttributeError):
+        pass
+    return DEFAULT_PAGE_SIZE
+
+PAGE_SIZE = get_page_size()
 
 # print some internal info of efc to help debug
 def get_unas_internal_info(mountpoint):
@@ -1516,6 +1651,7 @@ def get_unas_internal_info(mountpoint):
     page_shm = os.popen(cli_cmd + 'peek/shm/page').read().strip()
     journal_shm = os.popen(cli_cmd + 'peek/shm/journal').read().strip()
     file_shm = os.popen(cli_cmd + 'peek/shm/file').read().strip()
+    eos_shm = os.popen(cli_cmd + 'peek/shm/eos').read().strip()
 
     # inode
     inode = os.popen(cli_cmd + 'peek/inode').read().strip()
@@ -1533,7 +1669,7 @@ def get_unas_internal_info(mountpoint):
     readdircache = os.popen(cli_cmd + 'peek/readdircache').read().strip()
 
     # generate result string
-    res = 'EFC internal debug infos: inode:{}, page cache:{}, journal:{}, readdir cache:{}, tcmalloc:{}, volume shm:{}, file shm:{}, fh shm:{}, page shm:{}, journal shm:{}'.format(inode, pagecache, journal, readdircache, tcmalloc, volume_shm, file_shm, fh_shm, page_shm, journal_shm)
+    res = 'EFC internal debug infos: inode:{}, page cache:{}, journal:{}, readdir cache:{}, tcmalloc:{}, volume shm:{}, file shm:{}, fh shm:{}, page shm:{}, journal shm:{}, eos shm:{}'.format(inode, pagecache, journal, readdircache, tcmalloc, volume_shm, file_shm, fh_shm, page_shm, journal_shm, eos_shm)
     return res
 
 def check_unas_process_mem(unas_state, probe=None):
@@ -1976,8 +2112,13 @@ def get_alinas_security_credentials(credentials_source):
         logging.error('Failed to read credentials from %s, msg=%s', config_file, str(e))
         return None
 
-    if not credentials.get('AccessKeyId', None) or not credentials.get('AccessKeySecret', None):
-        logging.error("access_key_id or access_key_secret not found")
+    # AK + SK (legacy SigV4) or SecurityToken alone (ID token-only mode)
+    has_ak = bool(credentials.get('AccessKeyId', None))
+    has_sk = bool(credentials.get('AccessKeySecret', None))
+    has_token = bool(credentials.get('SecurityToken', None))
+    if not (has_ak and has_sk) and not (not has_ak and not has_sk and has_token):
+        logging.error("credentials invalid: require access_key_id + access_key_secret, "
+                      "or security_token alone (ID token-only mode)")
         return None
 
     return credentials
@@ -1994,7 +2135,82 @@ def try_fix_credentials_source_for_old_version(mount_name, base_path=STATE_FILE_
         logging.error('Failed to read certificate config from %s, msg=%s', certificate_config, str(e))
         return None
 
+def commit_certificate_update(state, state_file_dir, state_file, creation_time):
+    state["certificateCreationTime"] = creation_time
+    rewrite_state_file(state, state_file_dir, state_file)
+
+    # send SIGHUP to force a reload of the configuration file to trigger the stunnel process to notice the new certificate
+    pid = state.get("pid")
+    identity = get_stunnel_process_identity(state)
+    process_group = (
+        signal_stunnel_process_group_if_same(state, SIGHUP, identity)
+        if identity is not None else None)
+    if process_group is not None:
+        logging.info(
+            "SIGHUP signal to stunnel. PID: %d, group ID: %s", pid, process_group
+        )
+    else:
+        logging.warning("TLS tunnel is not running for %s", state_file)
+
+def check_certificate_override(state, state_file_dir, state_file):
+    """If an externally-signed override certificate has been staged next to
+    the current certificate.pem, atomically rename it onto certificate.pem,
+    refresh certificateCreationTime, persist state and SIGHUP stunnel.
+
+    Returns True when an override was applied (caller must skip the normal
+    refresh path this tick), False otherwise.
+
+    Override contract:
+        <certificate.pem>.override  -- a fresh, valid X.509 client cert,
+    written by an external tool (see /sbin/alinas-tls-cert-refresh).
+    """
+    cert_final = state.get("certificate")
+    if not cert_final:
+        return False
+    override = cert_final + ".override"
+    if not os.path.isfile(override):
+        return False
+
+    # Refuse to install a broken cert; stunnel would then fail to reload.
+    result = subprocess_call(
+        "openssl x509 -in %s -noout -subject" % override,
+        "Override certificate at %s is not a valid X.509 file" % override,
+    )
+    if result is None:
+        bad = override + ".bad-" + get_utc_now().strftime("%Y%m%dT%H%M%SZ")
+        try:
+            os.rename(override, bad)
+            logging.error(
+                "Discarded invalid override certificate (moved to %s)", bad
+            )
+        except OSError as e:
+            logging.error(
+                "Failed to quarantine invalid override %s: %s", override, e
+            )
+        return False
+
+    try:
+        os.rename(override, cert_final)  # same-directory POSIX-atomic rename
+    except OSError as e:
+        logging.error(
+            "Failed to apply override %s -> %s: %s", override, cert_final, e
+        )
+        return False
+
+    logging.info(
+        "Applied external override certificate at %s", cert_final
+    )
+    commit_certificate_update(
+        state, state_file_dir, state_file,
+        get_utc_now().strftime(CERT_DATETIME_FORMAT),
+    )
+    return True
+
+
 def check_certificate(config, state, state_file_dir, state_file, base_path=STATE_FILE_DIR):
+    if check_certificate_override(state, state_file_dir, state_file):
+        return
+
     certificate_creation_time = datetime.strptime(
         state["certificateCreationTime"], CERT_DATETIME_FORMAT
     )
@@ -2036,22 +2252,9 @@ def check_certificate(config, state, state_file_dir, state_file, base_path=STATE
         base_path=base_path,
     )
     if updated_certificate_creation_time:
-        state["certificateCreationTime"] = updated_certificate_creation_time
-        rewrite_state_file(state, state_file_dir, state_file)
-
-        # send SIGHUP to force a reload of the configuration file to trigger the stunnel process to notice the new certificate
-        pid = state.get("pid")
-        identity = get_stunnel_process_identity(state)
-        process_group = (
-            signal_stunnel_process_group_if_same(state, SIGHUP, identity)
-            if identity is not None else None)
-        if process_group is not None:
-            logging.info(
-                "SIGHUP signal to stunnel. PID: %d, group ID: %s", pid, process_group
-            )
-        else:
-            logging.warning("TLS tunnel is not running for %s", state_file)
-
+        commit_certificate_update(
+            state, state_file_dir, state_file, updated_certificate_creation_time
+        )
 
 def create_required_directory(config, directory):
     mode = 0o750
@@ -2276,12 +2479,12 @@ def create_ca_conf(
     alinas_client_auth_body = (
         alinas_client_auth_builder(
             public_key_path,
-            security_credentials["AccessKeyId"],
-            security_credentials["AccessKeySecret"],
+            security_credentials.get("AccessKeyId", None),
+            security_credentials.get("AccessKeySecret", None),
             date,
             region,
             fs_id,
-            security_credentials["SecurityToken"],
+            security_credentials.get("SecurityToken", None),
         )
         if credentials_source
         else ""
@@ -2331,16 +2534,22 @@ def alinas_client_auth_builder(
     fs_id,
     session_token=None,
 ):
-    public_key_hash = get_public_key_sha1(public_key_path)
+    if not access_key_id and not secret_access_key and session_token:
+        # ID token-only mode
+        access_key_id = TOKEN_ONLY_AK_SENTINEL
+        signature = TOKEN_ONLY_SIGNATURE_HEX
+    else:
+        public_key_hash = get_public_key_sha1(public_key_path)
 
-    if not public_key_path:
-        return None
+        if not public_key_path:
+            return None
 
-    canonical_request = create_canonical_request(
-        public_key_hash, date, access_key_id, region, fs_id, session_token
-    )
-    string_to_sign = create_string_to_sign(canonical_request, date, region)
-    signature = calculate_signature(string_to_sign, date, secret_access_key, region)
+        canonical_request = create_canonical_request(
+            public_key_hash, date, access_key_id, region, fs_id, session_token
+        )
+        string_to_sign = create_string_to_sign(canonical_request, date, region)
+        signature = calculate_signature(string_to_sign, date, secret_access_key, region)
+
     alinas_client_auth_str = "[ alinas_client_auth ]"
     alinas_client_auth_str += "\naccessKeyId = UTF8String:" + access_key_id
     alinas_client_auth_str += "\nsignature = OCTETSTRING:" + signature
@@ -2728,7 +2937,8 @@ def clean_shm_files(mount_uuid, mount_point, watchdog, shm_dir='/dev/shm', state
                  'page_%s' % shm_key,
                  'file_%s' % shm_key,
                  'bar_%s' % shm_key,
-                 'fh_%s' % shm_key
+                 'fh_%s' % shm_key,
+                 'eos_%s' % shm_key
                 ]
 
     for fi in shm_files:
@@ -2819,12 +3029,13 @@ def clean_up_dadi_caches(mount_uuid, state):
             continue
         remove_files_with_pattern(path.strip(), pattern)
 
+# efc之前的版本仍直接直接创建cgroup，需要清理。等以后全部更新到通过slice管理的版本，就不需要这个函数了。slice没有进程后会被systemd自主清理
 def clean_up_cgroup_workspace(mount_uuid):
-    workspace = os.path.join(CGROUP_DIR, mount_uuid)
+    workspace = os.path.join(OLD_CGROUP_DIR_EFC, mount_uuid)
     if os.path.exists(workspace):
         logging.warning('Cleanup unas cgroup workspace, dir:%s mount_uuid:%s' % (workspace, mount_uuid))
         os.rmdir(workspace)
-    workspace = os.path.join(OLD_CGROUP_DIR, mount_uuid)
+    workspace = os.path.join(OLD_CGROUP_DIR_EAC, mount_uuid)
     if os.path.exists(workspace):
         logging.warning('Cleanup unas cgroup workspace, dir:%s mount_uuid:%s' % (workspace, mount_uuid))
         os.rmdir(workspace)
@@ -3023,6 +3234,12 @@ def merge_command_contents(*configs):
                 merged[key] = larger_command(merged[key], command)
     return merged
 
+# METRICS_FILENAME 与 daemon /metrics（unas src/http_server/metrics.c
+# metrics_service_process）的输出按行序一一位置映射。daemon（unas）与
+# watchdog（alinas-utils）可能跨版本部署，/metrics 输出行数可能多于或少于
+# 本列表，写文件循环必须容忍行数不一致（见 update_monitor_metrics）。
+# 约定：新增指标文件只能在此追加，不得调整既有顺序；对应地，daemon 侧
+# /metrics 也只允许在末尾追加新行，不得改动既有行的顺序和内容。
 METRICS_FILENAME = [
     'capacity_counter',
     'inodes_counter',
@@ -3036,8 +3253,13 @@ METRICS_FILENAME = [
     'backend_throughput_counter',
     'backend_iops_counter',
     'backend_latency_counter',
+    # 历史拼写错误（qps_ounter），下游按文件名读取，保持不变以兼容
     'backend_meta_qps_ounter',
-    'backend_meta_latency_counter'
+    'backend_meta_latency_counter',
+    # 以下两项对应 unas d5aad6131 起 /metrics 末尾新增的两行
+    # （backend commit 耗时/次数、tiering 读写流量）
+    'backend_commit_counter',
+    'backend_tiering_throughput_counter'
 ]
 
 def update_monitor_metrics(state):
@@ -3056,7 +3278,11 @@ def update_monitor_metrics(state):
                 if not os.path.exists(dirname):
                     os.makedirs(dirname, exist_ok=True)
 
-                for i in range(len(metrics)):
+                # daemon 与 watchdog 可能跨版本：/metrics 行数可能多于
+                # （新 daemon 追加指标行）或少于（老 daemon）METRICS_FILENAME
+                # 项数，按两者较小值截断，避免索引越界，同时保证
+                # monitor_metrics_paths 里所有 pod 目录都能被更新
+                for i in range(min(len(metrics), metrics_types)):
                     filename = '%s/%s' % (dirname, METRICS_FILENAME[i])
                     with open(filename, 'w') as f:
                         f.write(metrics[i])
@@ -3307,6 +3533,18 @@ class SafeConfig(object):
     def getint(self, section, key, default, minvalue, maxvalue):
         try:
             value = self._config.getint(section, key)
+            if value < minvalue:
+                return minvalue
+            elif value > maxvalue:
+                return maxvalue
+            else:
+                return value
+        except:
+            return default
+
+    def getfloat(self, section, key, default, minvalue, maxvalue):
+        try:
+            value = self._config.getfloat(section, key)
             if value < minvalue:
                 return minvalue
             elif value > maxvalue:
@@ -3930,36 +4168,291 @@ class Command(object):
             if last_result is None:
                 continue
             last_exe_time, last_output = last_result
-            last_output = json.loads(last_output)
-            last_inner = last_output.get(self._key)
+            try:
+                last_output = json.loads(last_output)
+            except Exception:
+                continue
+            last_inner = last_output.get(self._key) if isinstance(last_output, dict) else None
+            if not isinstance(last_inner, dict):
+                continue
 
             if subkey:
-                last_sub_obj = last_inner.get(subkey) if last_inner else None
+                last_sub_obj = last_inner.get(subkey)
                 last_sub_inner = last_sub_obj if isinstance(last_sub_obj, dict) else last_inner
             else:
                 last_sub_inner = last_inner
 
             duration = (exe_time - last_exe_time).total_seconds()
+            if duration <= 0:
+                continue
+
+            last_value = last_sub_inner.get(name)
+            if last_value is None:
+                continue
 
             if rtype == 'complex':
                 expr = rule.get('expr')
-                if expr['type'] == 'div':
-                    num = value - last_sub_inner[name]
-                    divisor_diff = sub_inner[expr['divisor']] - last_sub_inner[expr['divisor']]
-                    if num < 0 or divisor_diff <= 0:
-                        continue
-                    fields[target] = num / divisor_diff
+                if not (expr and expr.get('type') == 'div'):
+                    continue
+                divisor = expr.get('divisor')
+                divisor_value = sub_inner.get(divisor)
+                last_divisor_value = last_sub_inner.get(divisor)
+                if divisor_value is None or last_divisor_value is None:
+                    continue
+                num = value - last_value
+                divisor_diff = divisor_value - last_divisor_value
+                if num < 0 or divisor_diff <= 0:
+                    continue
+                fields[target] = num / divisor_diff
             elif rtype == 'compute':
-                num = value - last_sub_inner[name]
+                num = value - last_value
                 if num < 0:
                     continue
                 fields[target] = num / duration
         return fields
 
-    def _parse_fuse_io_stat(self, result):
+    def _parse_json_io_stat(self, last_result, result):
         """
-        Parse fuse ios stat
+        Parse efc io/stat JSON output and compute average latency for each metric.
         
+        This method handles the JSON format returned by:
+        curl -sS --unix-socket /var/run/efc/<uuid>.monitor.sock 'http://host/v1/io/stat'
+        
+        JSON structure:
+        {
+            "metric_name": ["kqueue", "uqueue", ...],  # metric names
+            "io_stat": [
+                {
+                    "io_name": "getattr",              # operation name
+                    "io_count": [n1, n2, ...],         # call counts per metric
+                    "io_latency": [t1, t2, ...]        # total latency per metric
+                },
+                ...
+            ]
+        }
+        
+        Output fields are dynamically generated as: {io_name}_{metric}_time
+        Value = (latency_diff) / (count_diff), representing average latency per call.
+        """
+        exe_time, output = result
+        if last_result is None:
+            return None
+        last_exe_time, last_output = last_result
+        
+        try:
+            data = json.loads(output)
+            last_data = json.loads(last_output)
+            
+            metric_names = data.get('metric_name', [])
+            io_stat_list = data.get('io_stat', [])
+            last_io_stat_list = last_data.get('io_stat', [])
+            
+            # Build dict for last data lookup by io_name
+            last_io_stat_dict = {item['io_name']: item for item in last_io_stat_list}
+            
+            fields = {}
+            for io_item in io_stat_list:
+                io_name = io_item.get('io_name')
+                if not io_name or io_name not in last_io_stat_dict:
+                    continue
+                    
+                last_io_item = last_io_stat_dict[io_name]
+                io_latency = io_item.get('io_latency', [])
+                io_count = io_item.get('io_count', [])
+                last_io_latency = last_io_item.get('io_latency', [])
+                last_io_count = last_io_item.get('io_count', [])
+                
+                # Calculate average latency for each metric
+                for i, metric in enumerate(metric_names):
+                    if i >= len(io_latency) or i >= len(io_count):
+                        continue
+                    if i >= len(last_io_latency) or i >= len(last_io_count):
+                        continue
+                    
+                    lat_diff = io_latency[i] - last_io_latency[i]
+                    count_diff = io_count[i] - last_io_count[i]
+                    
+                    # Only output if there are new calls (count_diff > 0)
+                    if lat_diff >= 0 and count_diff > 0:
+                        field_name = f"{io_name}_{metric}_time"
+                        fields[field_name] = lat_diff / count_diff
+            
+            return fields
+        except (json.JSONDecodeError, KeyError, TypeError) as e:
+            logging.error('Failed to parse json_io_stat output: %s', str(e))
+            return None
+
+    def _parse_json_op_rate(self, last_result, result, metric, suffix='', only_ops=None):
+        """
+        Compute per-op QPS from efc io/stat JSON output.
+
+        For each operation, QPS = (io_count[metric]_diff) / duration, where the
+        metric column is located by name in metric_name (version-independent).
+        Output field is "{io_name}{suffix}".
+        """
+        exe_time, output = result
+        if last_result is None:
+            return None
+        last_exe_time, last_output = last_result
+
+        try:
+            data = json.loads(output)
+            last_data = json.loads(last_output)
+
+            metric_names = data.get('metric_name', [])
+            if metric not in metric_names:
+                logging.warning('%s metric "%s" not in io/stat output', self.name, metric)
+                return None
+            idx = metric_names.index(metric)
+
+            duration = (exe_time - last_exe_time).total_seconds()
+            if duration <= 0:
+                return None
+
+            last_io_stat_dict = {item['io_name']: item for item in last_data.get('io_stat', [])}
+
+            fields = {}
+            for io_item in data.get('io_stat', []):
+                io_name = io_item.get('io_name')
+                if not io_name or io_name not in last_io_stat_dict:
+                    continue
+                if only_ops is not None and io_name not in only_ops:
+                    continue
+
+                io_count = io_item.get('io_count', [])
+                last_io_count = last_io_stat_dict[io_name].get('io_count', [])
+                if idx >= len(io_count) or idx >= len(last_io_count):
+                    continue
+
+                count_diff = io_count[idx] - last_io_count[idx]
+                if count_diff < 0:
+                    continue
+                fields[f"{io_name}{suffix}"] = count_diff / duration
+
+            return fields
+        except (json.JSONDecodeError, KeyError, TypeError) as e:
+            logging.error('Failed to parse json_op_rate output: %s', str(e))
+            return None
+
+    def _parse_json_io_stat_long_tail(self, result):
+        """
+        Parse efc io/percentile JSON output (p90 and p99 latency)
+        
+        This method handles the JSON format returned by:
+        curl -sS --unix-socket /var/run/efc/<uuid>.monitor.sock 'http://host/v1/io/percentile/rotate?type=snapshot'
+        
+        JSON structure:
+        {
+            "metric_name": ["kqueue", "uqueue", ...],  # metric names
+            "io_stat": [
+                {
+                    "percentile": "precentile 99",
+                    "op_type": [
+                        {
+                            "op_name": "getattr",
+                            "io_latency": [l1, l2, ...] # latency of each <metrics_name> of <op_name> at <precentile>
+                        }
+                    ]
+                },
+                {
+                    "percentile": "precentile 90",
+                    "op_type": [
+                        {
+                            "op_name": "getattr",
+                            "io_latency": [l1, l2, ...] # latency of each <metrics_name> of <op_name> at <precentile>
+                        }
+                    ]
+                }
+            ]
+        }
+        Only output non-zero record
+        """
+        _, output = result
+        try:
+            data = json.loads(output)
+            
+            metrics_names = data.get('metric_name', [])
+            io_stat_list = data.get('io_stat', [])
+            
+            fields = {}
+            for percentile_item in io_stat_list:
+                percentile = percentile_item.get("percentile", None)
+                op_type = percentile_item.get("op_type", [])
+                if percentile is None or not op_type:
+                    continue
+                percentile = percentile.split(" ")[-1]
+                for op_item in op_type:
+                    op_name = op_item.get("op_name", None)
+                    io_latency = op_item.get("io_latency", [])
+                    if op_name is None or not io_latency:
+                        continue
+                    for i, metric in enumerate(metrics_names):
+                        if i >= len(io_latency):
+                            continue
+                        latency = float(io_latency[i])
+                        if latency <= 0:
+                            continue
+                        field_name = f"{op_name}_{metric}_p{percentile}"
+                        fields[field_name] = latency
+            return fields
+        except (json.JSONDecodeError, KeyError, TypeError) as e:
+            logging.error('Failed to parse json_io_stat_long_tail output: %s', str(e))
+            return None
+        
+    def _parse_json_io_burst(self, result):
+        """
+        Parse efc io/burst JSON output (burst of each op)
+        
+        This method handles the JSON format returned by:
+        curl -sS --unix-socket /var/run/efc/<uuid>.monitor.sock 'http://host/v1/io/burst'
+        
+        JSON structure:
+        {
+            "resolution" : "1.0000", # interval of each record, 1s default, can't change dynamically
+            "window_name": ["window1", "window2", ...], # for human view, we can ignore here
+            "io_stat" : [
+                {
+                    "op_name": "getattr",
+                    "qps": [q1, q2, ...]
+                }
+                ...
+            ]
+        }
+        Only output non-zero record
+        """
+        _, output = result
+        try:
+            data = json.loads(output)
+            
+            resolution = data.get('resolution', [])
+            io_burst_list = data.get('io_stat', [])
+            
+            fields = {}
+            for io_burst_item in io_burst_list:
+                op_name = io_burst_item.get("op_name", None)
+                qps = io_burst_item.get("qps", [])
+                if op_name is None or not qps:
+                    continue
+                for i, v in enumerate(qps):
+                    value = float(v)
+                    if value <= 0:
+                        continue
+                    if "throughput" in op_name:
+                        field_name = f"{op_name}_now-{str(i+1)}s"
+                    else:
+                        field_name = f"{op_name}_qps_now-{str(i+1)}s"
+                    fields[field_name] = value
+            return fields
+        except (json.JSONDecodeError, KeyError, TypeError) as e:
+            logging.error('Failed to parse json_io_burst output: %s', str(e))
+            return None
+    
+    def _parse_fuse_io_stat(self, last_result, result):
+        """
+        Parse fuse io stat, output total reqs of each op, and compute
+        qps / avg latency from the delta between the current result and
+        the last result.
+
         format is (words are all lower case and sorted):
 
         FUSE_LOOKUP: total reqs: 13593, tot_time_avg: 58
@@ -3971,22 +4464,58 @@ class Command(object):
         FUSE_GETATTR: total reqs: 3874757, tot_time_avg: 15
         FUSE_SETATTR: total reqs: 1195666, tot_time_avg: 109
 
+        For each op:
+            <op> = count  (total reqs)
+            fuse_xxx_qps = (count - last_count) / interval
+            fuse_xxx_avg_lat = (count * tot_time_avg - last_count * last_tot_time_avg)
+                               / (count - last_count)
         """
-        _, output = result
+        exe_time, output = result
         if not output:
             return None
         try:
-            fields = {}
             # The upstream shell pipeline lowercases the content and joins all
             # lines with spaces, so records look like:
             #   "fuse_lookup: total reqs: 13593, tot_time_avg: 58 "
-            # field_name is the part after 'fuse_' (e.g. 'lookup'),
-            # value is the number after 'total reqs:'.
-            pattern = re.compile(r'fuse_(\w+):\s*total\s+reqs:\s*(\d+)')
+            pattern = re.compile(
+                r'fuse_(\w+):\s*total\s+reqs:\s*(\d+),\s*tot_time_avg:\s*(\d+)')
+            fields = {}
+            stats = {}
             for match in pattern.finditer(output):
-                field_name = match.group(1)
-                value = int(match.group(2))
-                fields[field_name] = value
+                op = match.group(1)
+                # Keep values as int (arbitrary precision) to prevent overflow
+                count = int(match.group(2))
+                tot_time_avg = int(match.group(3))
+                stats[op] = (count, tot_time_avg)
+                if count > 0:
+                    fields[op] = count
+            if last_result is None:
+                return fields
+            last_exe_time, last_output = last_result
+            if not last_output:
+                return fields
+            last_stats = {}
+            for match in pattern.finditer(last_output):
+                last_stats[match.group(1)] = (int(match.group(2)), int(match.group(3)))
+            interval = (exe_time - last_exe_time).total_seconds()
+            if interval <= 0:
+                logging.error('Invalid interval %s for fuse_io_stat', interval)
+                return fields
+            for op, (count, tot_time_avg) in stats.items():
+                if op not in last_stats:
+                    continue
+                last_count, last_tot_time_avg = last_stats[op]
+                delta_count = count - last_count
+                if delta_count <= 0:
+                    # Counter was reset or no new request, skip this op
+                    continue
+                fields[f"fuse_{op}_qps"] = delta_count / interval
+                # Compute the delta of accumulated time in int space first,
+                # since count * tot_time_avg may exceed float precision
+                delta_total_time = count * tot_time_avg - last_count * last_tot_time_avg
+                if delta_total_time <= 0:
+                    continue
+                fields[f"fuse_{op}_avg_lat"] = delta_total_time / delta_count
             return fields
         except (ValueError, TypeError) as e:
             logging.error('Failed to parse fuse_io_stat output: %s', str(e))
@@ -4001,9 +4530,24 @@ class Command(object):
         if self._format == 'json':
             return self._parse_json_format(last_result, exe_time, output)
 
-        if self._name == 'efc_fuse_total_reqs':
-            return self._parse_fuse_io_stat(result)
+        # efc_process_op_latency uses JSON format from curl, parse it directly
+        # without predefined rules - fields are generated dynamically from JSON
+        if self._name == 'efc_process_op_latency':
+            return self._parse_json_io_stat(last_result, result)
+        elif self._name == 'efc_process_op_qps':
+            return self._parse_json_op_rate(last_result, result, 'uprocess')
+        elif self._name == 'efc_process_op_qps_tiering':
+            return self._parse_json_op_rate(
+                last_result, result, 'tiering_rtotal', suffix='_tiering',
+                only_ops={'setattr', 'read', 'write', 'remove', 'rename'})
+        elif self._name == 'efc_p90_p99_io_latency':
+            return self._parse_json_io_stat_long_tail(result)
+        elif self._name == 'efc_burst_info':
+            return self._parse_json_io_burst(result)
+        elif self._name == 'efc_fuse_total_reqs':
+            return self._parse_fuse_io_stat(last_result, result)
 
+        # Other commands use predefined rules to extract fields from text output
         rows = output.split('\n')
         units = [[row, *row.split()] for row in rows]
 
@@ -4014,7 +4558,7 @@ class Command(object):
                 logging.error('Cannot parse rule %s in command %s', str(rule), self.name)
                 return None
             if index < 0 or index >= len(units[0]):
-                logging.warning('%s Index %d is illegal for output "%s"', self.name, index, output)
+                logging.warning('%s metric "%s" index %d is illegal for output "%s"', self.name, name, index, output)
                 return None
 
             if rtype == 'compute':
@@ -4024,7 +4568,7 @@ class Command(object):
                 last_rows = last_output.split('\n')
                 last_units = [[last_row, *last_row.split()] for last_row in last_rows]
                 if len(last_units) != len(units) or len(last_units[0]) != len(units[0]):
-                    logging.error('%s Can not compute "%s" with "%s"', self.name, last_output, output)
+                    logging.error('%s metric "%s" can not compute "%s" with "%s"', self.name, name, last_output, output)
                     return None
                 num = (float(units[0][index]) - float(last_units[0][index]))
                 den = 0
@@ -4047,7 +4591,7 @@ class Command(object):
                 try:
                     state = json.loads(units[0][index])
                 except ValueError:
-                    logging.error('Unable to parse json from result of task %s "%s"', self.name, self._task)
+                    logging.error('%s metric "%s" unable to parse json from result of task "%s"', self.name, name, self._task)
                     return None
                 fields.update(state)
             # 仅支持平铺的json结构
@@ -4059,7 +4603,7 @@ class Command(object):
                 try:
                     last_output = json.loads(last_output_str)
                 except (ValueError, TypeError):
-                    logging.error('Failed to parse last JSON output for json-compute in task %s', self.name)
+                    logging.error('%s metric "%s" failed to parse last JSON output for json-compute', self.name, name)
                     continue
                 for key, curr_val in present_result.items():
                     try:
@@ -4084,13 +4628,14 @@ class Command(object):
                         continue
                     fields[key] = compute_result
             else:
-                logging.error('Unknown rule type %s in task %s', rtype, self.name)
+                logging.error('%s metric "%s" unknown rule type %s', self.name, name, rtype)
         return fields
 
     def parse(self, uuid, fsid, nodeid, last_result, result):
         exe_time, output = result
         record = {
             'type': self.target,
+            '__topic__': self.target,
             'hostaddr': self._hostaddr,
             'microtime': exe_time.strftime('%Y-%m-%d %H:%M:%S.%f'),
             'version': self.version,
@@ -4098,6 +4643,8 @@ class Command(object):
         if uuid:
             record.update({'mountuuid': uuid, 'fsid': fsid, 'nodeid': nodeid})
 
+        # Commands without rules output raw content directly, except efc_process_op_latency
+        # which parses JSON dynamically without predefined rules
         if self._rules is None:
             record.update({self.target: output})
         else:
@@ -4188,6 +4735,10 @@ class NasAgentConfigTask(object):
         self._region = None
         self._config = config
         self._env_monitor = env_monitor
+        # endpoint_type: 'intranet' (default) or 'internet'
+        # Priority: env NAS_AGENT_ENDPOINT_TYPE > config file > default 'intranet'
+        self._endpoint_type = os.environ.get('NAS_AGENT_ENDPOINT_TYPE') or config.get(
+            NAS_AGENT_CONFIG_SECTION, 'endpoint_type', default='intranet')
 
     @property
     def command_name(self):
@@ -4239,10 +4790,12 @@ class NasAgentConfigTask(object):
         return mounts
 
     def _config_server(self, server_name):
-        return 'http://logtail.%s-intranet.log.aliyuncs.com' % server_name
+        suffix = '-intranet' if self._endpoint_type == 'intranet' else ''
+        return 'http://logtail.%s%s.log.aliyuncs.com' % (server_name, suffix)
 
     def _endpoint(self, server_name):
-        return '%s-intranet.log.aliyuncs.com' % server_name
+        suffix = '-intranet' if self._endpoint_type == 'intranet' else ''
+        return '%s%s.log.aliyuncs.com' % (server_name, suffix)
 
     def _check_network(self, endpoint):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -4256,9 +4809,10 @@ class NasAgentConfigTask(object):
             sock.close()
 
     def _check_region(self, region, verbose):
-        reachable = self._check_network(self._endpoint(self._server_name(region)))
+        endpoint = self._endpoint(self._server_name(region))
+        reachable = self._check_network(endpoint)
         if verbose and not reachable:
-            logging.warning(f'endpoint of {region} is unreachable')
+            logging.warning(f'endpoint {endpoint} of {region} is unreachable')
         return reachable
 
     def _nas_agent_config(self, server_name):
@@ -4291,7 +4845,8 @@ class NasAgentConfigTask(object):
             with open(NAS_AGENT_CONF_PATH) as f:
                 conf = json.load(f)
                 addr = conf['config_server_address']
-                return re.findall(r'http://logtail\.(.*)-intranet\.log\.aliyuncs\.com', addr)[0]
+                # Accept both intranet and internet domain forms
+                return re.findall(r'http://logtail\.(.*?)(?:-intranet)?\.log\.aliyuncs\.com', addr)[0]
         except Exception as e:
             logging.error('Fail to read nas agent config, error %s', str(e))
         return None
@@ -4397,7 +4952,8 @@ class UpdateCommandsTask(object):
             with open(NAS_AGENT_CONF_PATH) as f:
                 conf = json.load(f)
                 addr = conf['config_server_address']
-                region = re.findall(r'http://logtail\.(.*)-intranet\.log\.aliyuncs\.com', addr)[0]
+                # Accept both intranet and internet domain forms
+                region = re.findall(r'http://logtail\.(.*?)(?:-intranet)?\.log\.aliyuncs\.com', addr)[0]
                 self._repo = NAS_AGENT_REMOTE_REPO_PATTERN % (region, region)
         return self._repo is not None
 
@@ -4907,16 +5463,20 @@ class EnvMonitor(object):
     def push_task(self, timeout, task):
         self._event_waiter.add_timer(timeout, task, task.run)
 
+    def _get_nas_agent_users(self):
+        users = self._config.get(NAS_AGENT_CONFIG_SECTION, 'nas_agent_users', default='1753764585815210,1821309699851419,1399950844521487')
+        return users.split(',')
+
     def start(self):
-        try:
-            os.makedirs(NAS_AGENT_USER_DIR, exist_ok=True)
-            user = self._config.get(NAS_AGENT_CONFIG_SECTION, 'nas_agent_user', default='1241392231042436')
+        os.makedirs(NAS_AGENT_USER_DIR, exist_ok=True)
+        for user in self._get_nas_agent_users():
             mode = stat.S_IFREG | stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH | stat.S_IWUSR
-            os.mknod(os.path.join(NAS_AGENT_USER_DIR, user), mode)
-        except OSError as e:
-            if e.errno != errno.EEXIST:
-                logging.error('Failed to create user file, error %s', str(e))
-                return
+            try:
+                os.mknod(os.path.join(NAS_AGENT_USER_DIR, user), mode)
+            except OSError as e:
+                if e.errno != errno.EEXIST:
+                    logging.error('Failed to create user file, error %s', str(e))
+                    return
 
         self._running = True
         self._executor = Pool(4)
@@ -4993,7 +5553,7 @@ def create_workspace():
 
 def adjust_memory_limit():
     global CGROUP_BASE_MEMORY_LIMIT_SIZE
-    memory_limit = int(os.popen("free -m | grep Mem | awk '{print $2}'").read().strip()) * CGROUP_MEMORY_LIMIT_RATIO * 1024 * 1024 / 100
+    memory_limit = int(os.popen("LC_ALL=C free -m | grep Mem | awk '{print $2}'").read().strip()) * CGROUP_MEMORY_LIMIT_RATIO * 1024 * 1024 / 100
     if CGROUP_BASE_MEMORY_LIMIT_SIZE < memory_limit:
         CGROUP_BASE_MEMORY_LIMIT_SIZE = memory_limit
 
@@ -5023,8 +5583,14 @@ def main():
 
     config = read_config()
     bootstrap_logging(config)
+    if _ARMS_BOOTSTRAP_MSG:
+        level, msg = _ARMS_BOOTSTRAP_MSG
+        if level == 'info':
+            logging.info(msg)
+        else:
+            logging.warning(msg)
 
-    poll_interval_sec = config.getint(WATCHDOG_CONFIG_SECTION, 'poll_interval_sec', default=3, minvalue=1, maxvalue=60)
+    poll_interval_sec = config.getfloat(WATCHDOG_CONFIG_SECTION, 'poll_interval_sec', default=3, minvalue=0.1, maxvalue=60)
     unmount_grace_period_sec = config.getint(WATCHDOG_CONFIG_SECTION, 'unmount_grace_period_sec',
                                              default=30, minvalue=10, maxvalue=600)
     global TOTAL_UNMOUNTED_LOG_MAX_SIZE

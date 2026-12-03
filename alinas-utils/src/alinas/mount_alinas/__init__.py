@@ -30,6 +30,9 @@
 #
 # The script will add recommended mount options, if not provided in fstab.
 
+import time
+_PROCESS_START_TS = time.time()
+
 import base64
 import fcntl
 import hashlib
@@ -38,6 +41,7 @@ import itertools
 import json
 import logging
 import os
+import signal
 import errno
 import re
 import socket
@@ -45,13 +49,13 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import hashlib
 import struct
 from uuid import uuid4
 import shutil
 import platform
 import math
+import hashlib
 
 from collections import namedtuple
 from contextlib import contextmanager
@@ -90,6 +94,8 @@ except ImportError:
     from urllib import urlencode
 
 from datetime import datetime, timedelta
+
+_PYTHON_IMPORT_END_TS = time.time()
 
 VERSION = 'unknown'
 SERVICE = 'aliyun-alinas'
@@ -172,6 +178,10 @@ DATE_ONLY_FORMAT = '%Y%m%d'
 SIGV4_DATETIME_FORMAT = '%Y%m%dT%H%M%SZ'
 CERT_DATETIME_FORMAT = '%y%m%d%H%M%SZ'
 
+# ID token-only mode: sentinel accessKeyId + placeholder signature
+TOKEN_ONLY_AK_SENTINEL = 'ALINAS_ID_TOKEN'
+TOKEN_ONLY_SIGNATURE_HEX = 'f' * 64
+
 # used in cgroup memory size calculation, get size via gdb, not accurate but enough
 UNAS_SHM_PAGE_CAPACITY_FLAG = 'g_unas_LocalDataCacheMemory'
 UNAS_SHM_PAGE_CAPACITY_DEFAULT = 12000
@@ -192,8 +202,9 @@ UNAS_SHM_FILE_SIZE = 64
 UNAS_SHM_DADI_CAPACITY_FLAG = 'g_tier_DadiMemCacheCapacityMB'
 UNAS_SHM_DADI_CAPACITY_DEFAULT = 0
 
-CGROUP_DIR = '/sys/fs/cgroup/memory/efc'
-OLD_CGROUP_DIR = '/sys/fs/cgroup/memory/eac'
+CGROUP_DIR = '/sys/fs/cgroup/memory/system.slice/system-efc.slice'
+OLD_CGROUP_DIR_EFC = '/sys/fs/cgroup/memory/efc'
+OLD_CGROUP_DIR_EAC = '/sys/fs/cgroup/memory/eac'
 CGROUP_LIMIT_FILE = 'memory.limit_in_bytes'
 CGROUP_PROCS_FILE = 'cgroup.procs'
 CGROUP_SWAP_CONTROL_FILE = 'memory.swappiness'
@@ -224,12 +235,20 @@ SESSMGR_BIN_PATH = '/usr/bin/%s' % SESSMGR_BIN_NAME
 EFC_SOCKET_SUFFIX = 'efc.sock'
 EAC_SOCKET_SUFFIX = 'eac.sock'
 EFC_MINIMUM_SUPPORTED_KERNEL_VERSIONS_CONFIG = '/etc/aliyun/alinas/aliyun-alinas-efc-minimum-supported-kernel-versions.json'
+# Precheck switch, passed as a mount option ("-o precheck"). mount(8) forwards only
+# -o to the helper, so an argv flag would be unusable through "mount -t alinas".
+PRE_CHECK_KEY = 'precheck'
+# Umount precheck switch, asked the same way ("-o umount_precheck"). It answers
+# whether a mount point is a bind root, so the umount script does not have to
+# carry its own copy of that rule.
+UMOUNT_PRE_CHECK_KEY = 'umount_precheck'
 
 VFUSE_UTIL_BIN_NAME = 'aliyun-alinas-efc-vsutils'
 VFUSE_UTIL_BIN_PATH = '/usr/bin/%s' % VFUSE_UTIL_BIN_NAME
 
 CMDUTIL_BIN_NAME = 'aliyun-alinas-efc-cmd'
 CMDUTIL_BIN_PATH = '/usr/bin/%s' % CMDUTIL_BIN_NAME
+CMDUTIL_LOG_CONF_PATH = '/etc/aliyun/alinas/log_conf.efc-cmd.json'
 
 NONFUSE_MOUNT_PATH = '/var/run/alinas/nonfuse_mounts'
 NONFUSE_MOUNT_LOCK = 'nonfuse_mounts.lock'
@@ -241,6 +260,7 @@ BIND_ROOT_DIR = STATE_FILE_DIR + '/bindroot'
 UNAS_BIN_NAME = 'aliyun-alinas-efc'
 UNAS_BIN_PATH = '/usr/bin/%s' % UNAS_BIN_NAME
 UNAS_LOG_CONF_TEMPLATE_PATH = '/etc/aliyun/alinas/log_conf.efc.json'
+APSARA_LOG_CONF_TEMPLATE_PATH = '/etc/aliyun/alinas/apsara_log_conf.json'
 VSC_LOG_CONF_TEMPLATE_PATH = '/etc/aliyun/alinas/log_conf.vsc.json'
 UNAS_LOG_DIR = '/var/log/aliyun/alinas'
 
@@ -335,6 +355,7 @@ STUNNEL_ALINAS_CONFIG = {
 WATCHDOG_BIN_NAME = 'aliyun-alinas-mount-watchdog'
 WATCHDOG_BIN_PATH = '/usr/bin/%s' % WATCHDOG_BIN_NAME
 WATCHDOG_SERVICE = 'aliyun-alinas-mount-watchdog'
+SLICE_BASE_NAME = 'system-efc.slice'
 SYSTEM_RELEASE_PATH = '/etc/system-release'
 OS_RELEASE_PATH = '/etc/os-release'
 RHEL8_RELEASE_NAME = 'Red Hat Enterprise Linux release 8'
@@ -367,10 +388,10 @@ def get_version():
     if VERSION == 'unknown':
         cmd = ''
         system_id, _ = get_system_release_id()
-        if 'ubuntu' in system_id:
-            cmd = "dpkg -l | grep aliyun-alinas | awk '{ print $3 }'"
+        if 'ubuntu' in system_id or 'debian' in system_id:
+            cmd = "dpkg-query -W -f='${Version}' aliyun-alinas-utils"
         else:
-            cmd = "yum list installed aliyun-alinas-utils | grep aliyun-alinas | awk '{ print $2 }'"
+            cmd = "rpm -q --qf '%{VERSION}-%{RELEASE}' aliyun-alinas-utils"
         proc = subprocess.Popen(cmd,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True, executable='/bin/bash')
         stdout, _ = proc.communicate()
@@ -382,12 +403,56 @@ def get_version():
     return VERSION
 
 
+def split_options(options):
+    """
+    Split a mount option string on commas, ignoring the commas inside a quoted value.
+
+    mount(8) hands over the whole '-o' value as a single string, so an option value
+    containing commas has to be quoted, e.g. '-o rw,tls_ciphers="cipher_a,cipher_b"'.
+    A quote is only honored where a value starts, that is right after the '=', anywhere
+    else it is an ordinary character. The quotes survive both fstab and mount(8) itself,
+    but a shell strips off one layer of them, thus an extra layer is required on the
+    command line.
+    """
+    parts = []
+    chars = []
+    quote = None
+
+    for c in options:
+        if quote:
+            if c == quote:
+                quote = None
+            chars.append(c)
+        elif c in '\'"' and chars and chars[-1] == '=':
+            quote = c
+            chars.append(c)
+        elif c == ',':
+            parts.append(''.join(chars))
+            chars = []
+        else:
+            chars.append(c)
+
+    if quote:
+        logging.warning('Unbalanced %s in mount options: %s', quote, options)
+
+    parts.append(''.join(chars))
+
+    return parts
+
+
+def unquote_option_value(value):
+    """Strip the quotes wrapping an option value, e.g. '"a,b"' becomes 'a,b'."""
+    if len(value) > 1 and value[0] in '\'"' and value[-1] == value[0]:
+        return value[1:-1]
+    return value
+
+
 def parse_options(options):
     opts = {}
-    for o in options.split(','):
+    for o in split_options(options):
         if '=' in o:
             k, v = o.split('=', 1)
-            opts[k] = v
+            opts[k] = unquote_option_value(v)
         else:
             opts[o] = None
     return opts
@@ -465,9 +530,9 @@ def write_umount_helper_info(mount_path, mount_point, helper_info_path='/run/mou
     try:
         system_id, _ = get_system_release_id()
         if 'ubuntu' in system_id:
-            version = os.popen("dpkg -l | grep libmount | awk '{print $3}'").read().strip()
+            version = os.popen("LC_ALL=C dpkg -l | grep libmount | awk '{print $3}'").read().strip()
         else:
-            version = os.popen("rpm -qi libmount | grep Version | awk '{print $3}'").read().strip()
+            version = os.popen("LC_ALL=C rpm -qi libmount | grep Version | awk '{print $3}'").read().strip()
         if version in UMOUNT_NEED_HELP:
             with open(helper_info_path, 'a+') as f:
                 f.write("SRC=%s TARGET=%s ROOT=/ OPTS=uhelper=fuse.aliyun-alinas-efc\n" % (mount_path, mount_point))
@@ -784,7 +849,8 @@ def check_network_status(fs_id, init_system, options):
 
 def start_watchdog(init_system):
     if init_system == 'init':
-        proc = subprocess.Popen(['/sbin/status', WATCHDOG_SERVICE], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = subprocess.Popen(['/sbin/status', WATCHDOG_SERVICE], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env=dict(os.environ, LC_ALL='C'))
         status, _ = proc.communicate()
         if 'stop' in status:
             with open(os.devnull, 'w') as devnull:
@@ -795,6 +861,14 @@ def start_watchdog(init_system):
     elif init_system == 'systemd':
         rc = subprocess.call(['systemctl', 'is-active', '--quiet', WATCHDOG_SERVICE])
         if rc != 0:
+            # A unit stuck in "failed (start-limit)" refuses to start until its
+            # failure counter is cleared, which would leave nothing to restart efc.
+            # Hosts still running an older unit file carry a start burst cap, so
+            # reset here rather than relying on the unit definition alone.
+            with open(os.devnull, 'w') as devnull:
+                if subprocess.call(['systemctl', 'reset-failed', WATCHDOG_SERVICE],
+                                   stdout=devnull, stderr=devnull) != 0:
+                    logging.debug('reset-failed on %s was not needed', WATCHDOG_SERVICE)
             with open(os.devnull, 'w') as devnull:
                 rc = subprocess.call(['systemctl', 'start', WATCHDOG_SERVICE], stdout=devnull, stderr=devnull)
                 if rc != 0:
@@ -859,8 +933,13 @@ def setup_local_dns(dns, ip, options, hostfile='/etc/hosts'):
             atomic_write_hostfile(options, lines, hostfile, tmpdir=os.path.dirname(hostfile))
 
 def execute_with_timeout(command, timeout, ignore_error=False):
-    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True, env=binary_path_env())
-    timer = threading.Timer(timeout, lambda process: process.kill(), [proc])
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True, env=binary_path_env(), start_new_session=True)
+    def kill_proc_group(process):
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    timer = threading.Timer(timeout, kill_proc_group, [proc])
     try:
         timer.start()
         stdout, stderr = proc.communicate()
@@ -941,13 +1020,21 @@ def unlock_file(fd):
         except IOError as e:
             raise
 
+def format_timestamp(ts):
+    return datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+
+def record_mount_stat(key, ts=None):
+    stat_timestamps[key] = ts if ts is not None else time.time()
+    if ts is not None:
+        logging.warning('[mount_stat] %s (ts: %s)', key, format_timestamp(ts))
+    else:
+        logging.warning('[mount_stat] %s', key)
+
 def init_mount_stats():
     stat_timestamps.clear()
-    record_mount_stat('mount_start')
-
-def record_mount_stat(key):
-    stat_timestamps[key] = time.time()
-    logging.warning('[mount_stat] %s', key)
+    record_mount_stat('process_start', _PROCESS_START_TS)
+    record_mount_stat('import_end', _PYTHON_IMPORT_END_TS)
+    record_mount_stat('mount_tls_start')
 
 def record_call(func, *args, **kwargs):
     """Call func with automatic latency recording."""
@@ -976,6 +1063,8 @@ def complete_mount_stats(ctx):
                  'protocol: tls\t'
                  'remote_mnt: %s\t'
                  'local_dir: %s\t'
+                 'python_import_latency: %.3f\t'
+                 'utils_init_latency: %.3f\t'
                  'lock_alinas_latency: %.3f\t'
                  'choose_proxy_addr_latency: %.3f\t'
                  'resolve_dns_latency: %.3f\t'
@@ -987,15 +1076,17 @@ def complete_mount_stats(ctx):
                  'total_latency: %.3f',
                  ctx.dns,
                  ctx.mountpoint,
+                 calc_step_latency('process_start', 'import_end'),
+                 calc_step_latency('import_end', 'mount_tls_start'),
                  calc_step_latency('lock_alinas'),
                  calc_step_latency('choose_proxy_addr'),
                  calc_step_latency('resolve_dns'),
                  calc_step_latency('get_clientaddr'),
                  calc_step_latency('create_certificate'),
-                 calc_step_latency('mount_start', 'stunnel_start'),
+                 calc_step_latency('process_start', 'stunnel_start'),
                  calc_step_latency('stunnel_start', 'proxy_ready'),
                  calc_step_latency('proxy_ready', 'nfs_mount_end'),
-                 calc_step_latency('mount_start', 'nfs_mount_end'))
+                 calc_step_latency('process_start', 'nfs_mount_end'))
 
     stat_timestamps.clear()
 
@@ -1127,8 +1218,13 @@ def get_alinas_security_credentials(options):
     if 'security_token' in options:
         credentials['SecurityToken'] = options['security_token']
 
-    if not credentials.get('AccessKeyId', None) or not credentials.get('AccessKeySecret', None):
-        fatal_error("access_key_id or access_key_secret not found")
+    # AK + SK (legacy SigV4) or SecurityToken alone (ID token-only mode)
+    has_ak = bool(credentials.get('AccessKeyId', None))
+    has_sk = bool(credentials.get('AccessKeySecret', None))
+    has_token = bool(credentials.get('SecurityToken', None))
+    if not (has_ak and has_sk) and not (not has_ak and not has_sk and has_token):
+        fatal_error("credentials invalid: require access_key_id + access_key_secret, "
+                    "or security_token alone (ID token-only mode)")
 
     return credentials
 
@@ -1474,8 +1570,8 @@ def create_ca_conf(
     alinas_client_auth_body = (
         alinas_client_auth_builder(
             public_key_path,
-            security_credentials["AccessKeyId"],
-            security_credentials["AccessKeySecret"],
+            security_credentials.get("AccessKeyId", None),
+            security_credentials.get("AccessKeySecret", None),
             date,
             region,
             fs_id,
@@ -1523,12 +1619,18 @@ def alinas_client_auth_builder(
     fs_id,
     session_token=None,
 ):
-    public_key_hash = get_public_key_sha1(public_key_path)
-    canonical_request = create_canonical_request(
-        public_key_hash, date, access_key_id, region, fs_id, session_token
-    )
-    string_to_sign = create_string_to_sign(canonical_request, date, region)
-    signature = calculate_signature(string_to_sign, date, secret_access_key, region)
+    if not access_key_id and not secret_access_key and session_token:
+        # ID token-only mode
+        access_key_id = TOKEN_ONLY_AK_SENTINEL
+        signature = TOKEN_ONLY_SIGNATURE_HEX
+    else:
+        public_key_hash = get_public_key_sha1(public_key_path)
+        canonical_request = create_canonical_request(
+            public_key_hash, date, access_key_id, region, fs_id, session_token
+        )
+        string_to_sign = create_string_to_sign(canonical_request, date, region)
+        signature = calculate_signature(string_to_sign, date, secret_access_key, region)
+
     alinas_client_auth_str = "[ alinas_client_auth ]"
     alinas_client_auth_str += "\naccessKeyId = UTF8String:" + access_key_id
     alinas_client_auth_str += "\nsignature = OCTETSTRING:" + signature
@@ -1557,9 +1659,17 @@ def subprocess_call(cmd, error_message):
     """Helper method to run shell openssl command and to handle response error messages"""
     retry_times = 3
     for retry in range(retry_times):
-        process = subprocess.Popen(
-            cmd.split(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True
-        )
+        try:
+            process = subprocess.Popen(
+                cmd.split(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True
+            )
+        except FileNotFoundError:
+            # Binary missing on PATH -- fail fast instead of letting the
+            # FileNotFoundError bubble up into do_with_lock's OSError/ENOENT
+            # branch, which would silently loop forever.
+            binary = cmd.split()[0] if cmd else "binary"
+            fatal_error("%s: required binary %r not found on PATH"
+                        % (error_message, binary))
         (output, err) = process.communicate()
         rc = process.poll()
         if rc != 0:
@@ -1810,7 +1920,6 @@ def get_mount_cmd(options):
     else:
         fatal_error('Option vers {} is wrong: use vers=3 or vers=4.0'.format(vers))
 
-
 def mount_nfs_directly(remote, path, mountpoint, options):
     mount_path = '%s:%s' % (remote, path)
 
@@ -1833,6 +1942,8 @@ def mount_nfs_directly(remote, path, mountpoint, options):
 
 
 def mount_tls(ctx):
+    init_mount_stats()
+
     logging.info('Mount tls: fs=%s, dns=%s, path=%s, mp=%s, options=%s',
                  ctx.fs_id,
                  ctx.dns,
@@ -1840,7 +1951,6 @@ def mount_tls(ctx):
                  ctx.mountpoint,
                  sanitize_options_for_log(ctx.options))
 
-    init_mount_stats()
     with start_tx('Stunnel', ctx) as tx:
         config_file, process, cmd, cert_details = bootstrap_tls(ctx.config, ctx.fs_id, ctx.mountpoint, tx.local_dns, ctx.dns, ctx.credentials, ctx.options)
         tx.commit(config_file, process, cmd, cert_details)
@@ -1938,7 +2048,52 @@ def rename_file(tmp_file, dst_file):
             logging.error('Fail to clear tmp file:%s, err msg:%s', tmp_file, str(e1))
         raise e
 
-def create_unas_mount_dir(options, mount_uuid, global_dir=UNAS_LOG_DIR):
+def softlink_to_log_dir(dns, log_dir, global_dir=UNAS_LOG_DIR):
+    '''
+        https://project.aone.alibaba-inc.com/v2/project/958130/task/80135860
+        新架构日志搜集要求路径中包含fsid标识, 如下:
+        /var/log/aliyun/alinas/efc-M1nS8yww/  =>  /var/log/aliyun/alinas/${hash-fsid}/efc-M1nS8yww/
+        其中hash-fsid前6位=文件系统hash的前6位, 后4位=文件系统名称后4位, 为了兼容, 这里只需要创建一个软连接到原来的路径
+        cpfs域名规则:
+        cpfs-<fsid>-<seqid>.<region>.aliyuncs.com
+        cpfs-<fsid>-<seqid>.<region>.cpfs.com
+    '''
+    parts = dns.split('-')
+    if len(parts) < 2:
+        logging.warning("fail to resolve fsid from dns: %s", dns)
+        return
+    fsid = parts[1]
+    if len(fsid) < 4:
+        logging.warning("fsid length less than 4, fsid: %s", fsid)
+        return
+    # hash前6位
+    softlink_prefix = hashlib.sha256(fsid.encode("utf-8")).hexdigest()[:6]
+    # fsid自身后4位
+    softlink_suffix = fsid[-4:]
+    softlink_dir = os.path.join(global_dir, f'{softlink_prefix}{softlink_suffix}')
+    # 创建软链接目录
+    if not os.path.exists(softlink_dir):
+        os.makedirs(softlink_dir, exist_ok=True)
+    # 创建软连接
+    efc_log_dir = os.path.basename(log_dir)
+    softlink_path = os.path.join(softlink_dir, efc_log_dir)
+    try:
+        # 检查软链接是否已存在且指向正确的路径
+        if os.path.islink(softlink_path):
+            current_target = os.readlink(softlink_path)
+            if current_target == log_dir:
+                return
+            else:
+                logging.warning(f'Soft link exists but points to wrong target: {softlink_path} -> {current_target}. Removing...')
+                os.unlink(softlink_path)  # 删除旧的软链接
+        # 创建新的软链接
+        os.symlink(log_dir, softlink_path)
+        logging.info(f'Created soft link: {softlink_path} -> {log_dir}')
+    except Exception as e:
+        raise Exception(f'Failed to create soft link: {softlink_path} -> {log_dir}, error: {str(e)}')
+    
+
+def create_unas_mount_dir(options, dns, mount_uuid, global_dir=UNAS_LOG_DIR):
     '''
         sessmgr log/conf file path like this:
         eg.
@@ -1974,6 +2129,9 @@ def create_unas_mount_dir(options, mount_uuid, global_dir=UNAS_LOG_DIR):
         log_dir_path = os.path.join(log_dir_path, current)
         if not os.path.exists(log_dir_path):
             os.makedirs(log_dir_path, exist_ok=True)
+            
+        # newarch required
+        softlink_to_log_dir(dns, dir_path, global_dir)
 
         # cache access log goes to its own dir, not mixed with efc log;
         # created lazily below only when the efc conf actually routes
@@ -2025,6 +2183,84 @@ def create_unas_mount_dir(options, mount_uuid, global_dir=UNAS_LOG_DIR):
 
     except Exception as e:
         fatal_error('Fail to create mount dir, exception msg:%s' % str(e))
+
+
+def sync_global_apsara_log_conf(mount_uuid, options=None, global_log_dir=UNAS_LOG_DIR,
+                                template_path=APSARA_LOG_CONF_TEMPLATE_PATH,
+                                global_conf_path='/usr/bin/apsara_log_conf.json'):
+    """
+    每次挂载后，读取 /etc/aliyun/alinas/apsara_log_conf.json 模板，
+    根据 /var/log/aliyun/alinas/efc-<uuid>/log_conf.efc.json 中的实际路径和日志等级
+    生成一份新的配置，写入 /usr/bin/apsara_log_conf.json。
+    仅在挂载选项 kvc_UseLocalDisk=true 且 kvc_LocalDiskUseMock=false 时执行写入。
+    注意：/usr/bin/apsara_log_conf.json 是全局共享的运行时回退配置，
+    并发挂载时后执行的挂载会覆盖前者配置。
+    """
+    try:
+        if options is None:
+            logging.info('Skip syncing global apsara log conf: no mount options provided')
+            return
+        use_local_disk = str(options.get('g_kvc_UseLocalDisk', '')).lower()
+        use_mock = str(options.get('g_kvc_LocalDiskUseMock', 'false')).lower()
+        if use_local_disk != 'true' or use_mock != 'false':
+            logging.info('Skip syncing global apsara log conf: kvc_UseLocalDisk=%s, kvc_LocalDiskUseMock=%s',
+                         use_local_disk, use_mock)
+            return
+
+        per_mount_conf_path = os.path.join(global_log_dir, 'efc-' + mount_uuid, 'log_conf.efc.json')
+        with open(per_mount_conf_path, 'r') as f:
+            per_mount_conf = json.load(f)
+        with open(template_path, 'r') as f:
+            global_conf = json.load(f)
+
+        per_mount_path = per_mount_conf.get('Sinks', {}).get('FileSinkApsara', {}).get('LogFilePath')
+        per_mount_loggers = per_mount_conf.get('Loggers', {})
+        if not per_mount_path and not per_mount_loggers:
+            logging.warning('No usable log config in %s, skip sync', per_mount_conf_path)
+            return
+
+        changed = False
+
+        # sync FileSinkApsara log path
+        global_sinks = global_conf.get('Sinks', {})
+        file_sink = global_sinks.get('FileSinkApsara')
+        if per_mount_path and file_sink and file_sink.get('LogFilePath') != per_mount_path:
+            file_sink['LogFilePath'] = per_mount_path
+            changed = True
+
+        # determine the default level from root logger, fallback to first available level
+        default_level = per_mount_loggers.get('/', {}).get('FileSinkApsara')
+        if not default_level:
+            for sink_map in per_mount_loggers.values():
+                for level in sink_map.values():
+                    default_level = level
+                    break
+                if default_level:
+                    break
+
+        # unify all logger levels in global conf based on per-mount conf
+        global_loggers = global_conf.get('Loggers', {})
+        for logger_name, sink_map in global_loggers.items():
+            for sink_name in sink_map:
+                new_level = per_mount_loggers.get(logger_name, {}).get(sink_name)
+                if new_level is None:
+                    new_level = default_level
+                if new_level and sink_map[sink_name] != new_level:
+                    sink_map[sink_name] = new_level
+                    changed = True
+
+        if not changed:
+            return
+
+        tmp_path = global_conf_path + '.tmp'
+        with open(tmp_path, 'w') as f:
+            json.dump(global_conf, f, indent=4)
+            f.write('\n')
+        os.replace(tmp_path, global_conf_path)
+        logging.info('Synced global apsara log conf from %s to %s', per_mount_conf_path, global_conf_path)
+    except Exception as e:
+        logging.warning('Failed to sync global apsara log conf: %s', str(e))
+
 
 MOUNT_TYPE_ALL='eac_efc'
 MOUNT_TYPE_EFC='aliyun-alinas-efc'
@@ -2271,6 +2507,158 @@ def fuse_kernel_has_recovery(ctx):
     dev_name = FUSE_DEV_NAME if 'fuse_dev' not in ctx.options else ctx.options['fuse_dev']
     return check_fuse_dev_has_recovery(dev_name)
 
+# ---- fuse module identity, precheck only ------------------------------------
+# Two checks, failover is fatal and srcversion only warns: the module in memory may be
+# the distribution one, or a newer kmod on disk may not be the loaded copy.
+FUSE_RUNNING_MODULE_NAMES = ('fuse', 'fuse2')
+# Same order depmod searches them in, so the copy reported is the one modprobe picks.
+FUSE_KMOD_SUBDIRS = ('updates/fs/fuse', 'extra/fs/fuse')
+# mount(8) runs the helper with a stripped environment, so PATH does not carry /usr/sbin
+# and a bare "modinfo" fails to exec; resolve it by path, bare name last.
+MODINFO_CANDIDATES = ('/sbin/modinfo', '/usr/sbin/modinfo', '/bin/modinfo',
+                      '/usr/bin/modinfo', 'modinfo')
+# Every fuse problem points here instead of guessing at a fix.
+FUSE_INSTALL_GUIDE = ('https://help.aliyun.com/zh/cpfs/bmcpfs/user-guide/'
+                      'mount-cpfs-for-lingjun-on-ecs-egs'
+                      '#步骤一安装-kmod-fuse仅-alibaba-cloud-linux')
+
+
+def read_srcversion(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except (IOError, OSError):
+        return ''
+
+
+def loaded_module_names():
+    """Names of the modules actually loaded into the kernel.
+
+    /sys/module cannot answer this: a driver built into the kernel gets a sysfs entry as
+    well, so its name would shadow the kmod that is really loaded.
+    """
+    names = set()
+    try:
+        with open('/proc/modules') as f:
+            for line in f:
+                fields = line.split()
+                if fields:
+                    names.add(fields[0])
+    except (IOError, OSError):
+        logging.warning('precheck: failed to read /proc/modules')
+    return names
+
+
+def running_fuse_module():
+    """Name of the fuse module loaded from the alinas kmod, '' when none is loaded."""
+    loaded = loaded_module_names()
+    for name in FUSE_RUNNING_MODULE_NAMES:
+        if name in loaded:
+            return name
+    return ''
+
+
+def ko_srcversion(path):
+    """srcversion read out of the module file itself, '' when modinfo cannot give it."""
+    for exe in MODINFO_CANDIDATES:
+        try:
+            return subprocess.check_output([exe, '-F', 'srcversion', path],
+                                           stderr=subprocess.DEVNULL).decode().strip()
+        except (OSError, subprocess.CalledProcessError):
+            continue
+    return ''
+
+
+def installed_fuse_kmod(module):
+    """(srcversion file, srcversion) of the kmod installed for the running kernel.
+
+    Both layouts the packages use are probed: extra/ on Alibaba Cloud Linux, updates/
+    on Ubuntu, where the module is also renamed to fuse2 to coexist with the stock one.
+    Alibaba Cloud Linux ships a plain-text <module>.srcversion next to the module, the
+    Ubuntu package ships the .ko alone, so fall back to the module's own .modinfo.
+    """
+    if not module:
+        return '', ''
+    for sub in FUSE_KMOD_SUBDIRS:
+        path = '/lib/modules/%s/%s/%s.srcversion' % (platform.release(), sub, module)
+        srcversion = read_srcversion(path)
+        if srcversion:
+            return path, srcversion
+    for sub in FUSE_KMOD_SUBDIRS:
+        path = '/lib/modules/%s/%s/%s.ko' % (platform.release(), sub, module)
+        if not os.path.exists(path):
+            continue
+        srcversion = ko_srcversion(path)
+        if srcversion:
+            return path, srcversion
+    return '', ''
+
+
+def fuse_module_hint():
+    """Why the running fuse is not the EFC build, worded for the operator."""
+    module = running_fuse_module()
+    if not module:
+        return 'the fuse driver is built into the kernel instead of loaded from the alinas kmod'
+    path, installed = installed_fuse_kmod(module)
+    running = read_srcversion('/sys/module/%s/srcversion' % module)
+    if not installed:
+        return ('no alinas fuse kmod is installed for kernel %s, so "%s" comes from the '
+                'distribution image; download and install the kmod-fuse package for this kernel'
+                % (platform.release(), module))
+    if installed != running:
+        return ('"%s" in memory is %s while %s holds %s: the installed module was never '
+                'reloaded, run "rmmod %s" (or reboot) to pick it up'
+                % (module, running, path, installed, module))
+    return ('"%s" srcversion %s matches the installed kmod, so the module predates failover '
+            'support; download and install a newer kmod-fuse package' % (module, running))
+
+
+def precheck_fuse(ctx):
+    """Hard gate on failover, soft gate on "installed == running"."""
+    dev_name = FUSE_DEV_NAME if 'fuse_dev' not in ctx.options else ctx.options['fuse_dev']
+    if not os.path.exists(dev_name):
+        fatal_error('precheck failed: %s does not exist, no fuse module is loaded for kernel '
+                    '%s; follow the installation steps at %s'
+                    % (dev_name, platform.release(), FUSE_INSTALL_GUIDE))
+
+    # Same probe as the mount path: open the device and issue FUSE_DEV_IOC_RECOVER, EINVAL
+    # meaning the kernel understands it. No failover support means no kernel-side fd
+    # hand-over, so the node is refused.
+    if not check_fuse_dev_has_recovery(dev_name):
+        fatal_error('precheck failed: %s does not support FUSE_DEV_IOC_RECOVER, the client '
+                    'cannot fail over; %s. Follow the installation steps at %s'
+                    % (dev_name, fuse_module_hint(), FUSE_INSTALL_GUIDE))
+
+    module = running_fuse_module()
+    running = read_srcversion('/sys/module/%s/srcversion' % module)
+    path, installed = installed_fuse_kmod(module)
+    warned = False
+    if not module:
+        warned = True
+        logging.warning('precheck: no fuse module is loaded, the driver is built into the kernel')
+        print('precheck: [Warn] no fuse module is loaded for kernel %s, the driver in use is '
+              'the one built into the kernel; follow the installation steps at %s'
+              % (platform.release(), FUSE_INSTALL_GUIDE))
+    elif not installed:
+        warned = True
+        logging.warning('precheck: no alinas fuse kmod installed, running %s', module)
+        print('precheck: [Warn] no alinas fuse kmod is installed for kernel %s, "%s" comes '
+              'from the distribution image; follow the installation steps at %s'
+              % (platform.release(), module, FUSE_INSTALL_GUIDE))
+    elif installed != running:
+        warned = True
+        logging.warning('precheck: fuse srcversion mismatch, memory %s, %s %s',
+                        running, path, installed)
+        print('precheck: [Warn] "%s" in memory is %s but %s holds %s; the module was not '
+              'reloaded after the upgrade, run "rmmod %s" or reboot, and follow the '
+              'installation steps at %s'
+              % (module, running, path, installed, module, FUSE_INSTALL_GUIDE))
+    # Failover decides the mount, a mismatch above only warns; name the module in use.
+    coexist = ', the alinas kmod loaded next to the built-in fuse' if module == 'fuse2' else ''
+    print('precheck: fuse ok (%s srcversion %s, failover supported%s%s)'
+          % (module or 'builtin', running or 'unknown',
+             ', see warnings above' if warned else '', coexist))
+
 def check_sessmgr_required(ctx, mount_uuid, mount_upgrade):
     sessmgr_required = False
 
@@ -2322,19 +2710,20 @@ def check_fuse_protocol():
         return False
     return True
 
-def wait_mount_completed(mount_uuid, mount_path, timeout=3):
+def wait_mount_completed(ctx, mount_uuid, mount_path, timeout=3):
     start_time = time.monotonic()
     deadline = start_time + max(0.0, timeout)
     readiness_deadline = min(
         deadline, start_time + efc_process.EFC_READINESS_TIMEOUT)
     local_mount_dns = mount_uuid + ':' + mount_path
     sleep_time = efc_process.EFC_READINESS_POLL_INTERVAL
+    skip_check = str(ctx.options.get('g_nonfuse_Enable', 'false')).lower() == 'true'
     observed_running = False
     try:
         while True:
             unas_mounts = get_current_unas_mounts(MOUNT_TYPE_EFC)
             for m in unas_mounts:
-                if m.server == local_mount_dns and check_fuse_protocol():
+                if m.server == local_mount_dns and (skip_check or check_fuse_protocol()):
                     return True
 
             # Always check the mount once, even if earlier stages used the
@@ -2443,16 +2832,32 @@ def precheck_unas_flag(fs_type, mount_path, options):
         logging.info('Not flag check')
         return {}
     net = options.get('net', '')
-    # cpfs: check whether the backend supports lease
+    # cpfs: check whether the backend supports lease/newarch/kv
     # vsc:  check whether the backend is CIPU (blkpt zerocopy)
-    check_lease = fs_type == 'cpfs' and options.get('g_lease_Enable') != 'false'
+    if fs_type == 'cpfs':
+        user_disable_lease = options.get('g_lease_Enable') == 'false'
+        user_aware_newarch = 'g_newarch_Enable' in options
+        user_aware_kv = 'g_kvc_Enable' in options
+        check_cpfs = not (user_disable_lease and user_aware_newarch and user_aware_kv)
+    else:
+        check_cpfs = False
     check_vsc = net == 'vsc'
-    if not (check_lease or check_vsc):
+    if not (check_cpfs or check_vsc):
         return {}
     backend_config_map = precheck_fs_config(mount_path, options)
-    if check_lease:
-        options['g_lease_Enable'] = 'true' if backend_config_map.get('lease_enabled') else 'false'
+    if check_cpfs:
+        # 当用户没有显式关闭lease时，根据precheck探测结果设置lease开关
+        if not user_disable_lease:
+            options['g_lease_Enable'] = 'true' if backend_config_map.get('lease_enabled') else 'false'
+        # 当用户没有传递newarch挂载参数时，根据precheck探测结果设置newarch开关
+        if not user_aware_newarch:
+            options['g_newarch_Enable'] = 'true' if backend_config_map.get('newarch_enabled') else 'false'
+        # 当用户没有传递kv挂载参数时，根据precheck探测结果设置kv开关
+        if not user_aware_kv:
+            options['g_kvc_Enable'] = 'true' if backend_config_map.get('kv_enabled') else 'false'
     if check_vsc:
+        if 'g_efc_EnableVscBatch' not in options:
+            options['g_efc_EnableVscBatch'] = 'true' if backend_config_map.get('vsc_batch_enabled') else 'false'
         if backend_config_map.get('blkpt_zerocopy'):
             logging.info('precheck: blkpt_zerocopy enabled, backend is CIPU')
         if backend_config_map.get('registered_zerocopy'):
@@ -2549,13 +2954,15 @@ def gen_short_uuid():
         uuid += uuidChars[x % 0x3E]
     return uuid
 
-def gen_unas_uuid(is_bindroot, bind_root_dns):
+def gen_unas_uuid(is_bindroot, bind_root_dns, accesspoint=None):
     try:
         while True:
             uuid = gen_short_uuid()
             if is_bindroot:
                 uuid_prefix = bindroot_uuid_prefix(bind_root_dns)
                 uuid = uuid_prefix + '-' + uuid
+            if accesspoint:
+                uuid = uuid + '-' + accesspoint
             # check uuid not duplicated
             state_file_path = os.path.join(STATE_FILE_DIR, unas_state_file_name(uuid))
             if not os.path.exists(state_file_path):
@@ -2707,7 +3114,7 @@ def check_unas_bindmount(ctx):
 
                 return real_mountpoint, mount_uuid
         # not found exists bindroot, prepare one
-        mount_uuid = gen_unas_uuid(True, ctx.dns)
+        mount_uuid = gen_unas_uuid(True, ctx.dns, ctx.options.get('accesspoint'))
         return None, mount_uuid
 
     except Exception as e:
@@ -2833,14 +3240,18 @@ def precheck_fs_config(mount_path, options):
     protocol = options.get('protocol')
     net_type = options.get('net')
     precheck_flags = get_precheck_fs_flags(options)
-    cmd = '%s --cmdline_command=precheckconfig --cmdline_server=%s --cmdline_protocol=%s --cmdline_net_type=%s %s' % (CMDUTIL_BIN_PATH, mount_path, protocol, net_type, precheck_flags)
+    cmd = '%s --cmdline_command=precheckconfig --cmdline_server=%s --cmdline_protocol=%s --cmdline_net_type=%s %s --apsara_log_conf_path=%s' % (CMDUTIL_BIN_PATH, mount_path, protocol, net_type, precheck_flags, CMDUTIL_LOG_CONF_PATH)
     errcode, stdmsg, errmsg = exec_cmd_in_subprocess(cmd)
     if errcode != 0 and 'lease_enabled' not in stdmsg:
-        fatal_error('Failed to get precheckconfig, cmd:%s, errcode:%s, stdmsg:%s, errmsg:%s' % (cmd, errcode, stdmsg, errmsg))
+        fatal_error('Failed to get precheckconfig %s [%s]' % (mount_path, errmsg.strip()))
     logging.info("precheck_fs_config cmd:%s, stdmsg:%s" % (cmd, stdmsg))
     config_map['lease_enabled'] = 'lease_enabled:true' in stdmsg
+    # only new-arch efc can print this message
+    config_map['newarch_enabled'] = 'newarch_enabled:true' in stdmsg
+    config_map['kv_enabled'] = 'kv_enabled:true' in stdmsg
     config_map['registered_zerocopy'] = 'registered_zerocopy:true' in stdmsg
     config_map['blkpt_zerocopy'] = 'blkpt_zerocopy:true' in stdmsg
+    config_map['vsc_batch_enabled'] = 'vsc_batch_enabled:true' in stdmsg
     return config_map
 
 def get_mount_err_log(uuid):
@@ -2861,6 +3272,7 @@ def get_unas_internal_info(mountpoint):
     page_shm = os.popen(cli_cmd + 'peek/shm/page').read().strip()
     journal_shm = os.popen(cli_cmd + 'peek/shm/journal').read().strip()
     file_shm = os.popen(cli_cmd + 'peek/shm/file').read().strip()
+    eos_shm = os.popen(cli_cmd + 'peek/shm/eos').read().strip()
 
     # inode
     inode = os.popen(cli_cmd + 'peek/inode').read().strip()
@@ -2878,8 +3290,23 @@ def get_unas_internal_info(mountpoint):
     readdircache = os.popen(cli_cmd + 'peek/readdircache').read().strip()
 
     # generate result string
-    res = 'EFC internal debug infos: inode:{}, page cache:{}, journal:{}, readdir cache:{}, tcmalloc:{}, volume shm:{}, file shm:{}, fh shm:{}, page shm:{}, journal shm:{}'.format(inode, pagecache, journal, readdircache, tcmalloc, volume_shm, file_shm, fh_shm, page_shm, journal_shm)
+    res = 'EFC internal debug infos: inode:{}, page cache:{}, journal:{}, readdir cache:{}, tcmalloc:{}, volume shm:{}, file shm:{}, fh shm:{}, page shm:{}, journal shm:{}, eos shm:{}'.format(inode, pagecache, journal, readdircache, tcmalloc, volume_shm, file_shm, fh_shm, page_shm, journal_shm, eos_shm)
     return res
+       
+def add_slice(mount_cmd, uuid):
+    init_system = get_init_system()
+    if init_system != 'systemd':
+        return mount_cmd
+
+    # If mount_cmd already starts with systemd-run, return directly, for upgrade
+    if mount_cmd.startswith('systemd-run'):
+        return mount_cmd
+    
+    # Use system-efc.slice directly with timestamped unit name
+    timestamp = int(time.time())
+    mount_cmd = f'systemd-run --unit=efc-daemon-{uuid}-{timestamp} --scope --slice={SLICE_BASE_NAME} {mount_cmd}'
+
+    return mount_cmd
 
 def run_mount_unas(ctx, mount_uuid, mount_point, mount_path, is_upgrade, sessmgr_required):
     try:
@@ -2905,7 +3332,8 @@ def run_mount_unas(ctx, mount_uuid, mount_point, mount_path, is_upgrade, sessmgr
             logging.info('Write state file success: %s' % state_file)
 
         # create mount dir(unas log)
-        create_unas_mount_dir(ctx.options, mount_uuid)
+        create_unas_mount_dir(ctx.options, ctx.dns, mount_uuid)
+        sync_global_apsara_log_conf(mount_uuid, ctx.options)
         operation_deadline = time.monotonic() + UNAS_MOUNT_TIMEOUT
         if is_upgrade:
             # Only retry an inconclusive upgrade preflight. DEAD is already
@@ -2935,6 +3363,8 @@ def run_mount_unas(ctx, mount_uuid, mount_point, mount_path, is_upgrade, sessmgr
                     'state:%s reason:%s]' % (
                         UNAS_APP_NAME, mount_uuid, mount_path,
                         pre_upgrade_probe.state, pre_upgrade_probe.reason))
+        # define slice 
+        mount_cmd = add_slice(mount_cmd, mount_uuid)
         command_timeout = max(0.0, operation_deadline - time.monotonic())
         errcode = execute(mount_cmd, command_timeout)
 
@@ -2964,7 +3394,7 @@ def run_mount_unas(ctx, mount_uuid, mount_point, mount_path, is_upgrade, sessmgr
 
             mount_timeout = max(0.0, operation_deadline - time.monotonic())
             mounted = wait_mount_completed(
-                mount_uuid, mount_path, mount_timeout)
+                ctx, mount_uuid, mount_path, mount_timeout)
             if mounted:
                 info = 'upgrade' if is_upgrade else 'mount'
                 if post_probe is None:
@@ -2973,6 +3403,10 @@ def run_mount_unas(ctx, mount_uuid, mount_point, mount_path, is_upgrade, sessmgr
                 efc_pid = (post_probe.owner_pid
                            if post_probe.state == efc_process.EFC_RUNNING else None)
                 add_cgroup_limit(ctx, mount_uuid, efc_pid=efc_pid)
+                # Do not stop/restart the watchdog from the mount path to
+                # migrate an online-upgrade cgroup. Concurrent mounts can race
+                # with that service transition; the unit Slice setting takes
+                # effect on the next safe service start instead.
                 logging.info('Successfully %s %s at %s', info, mount_path, mount_point)
                 print("%s %s:%s successfully" % (info, UNAS_APP_NAME, mount_path))
             else:
@@ -3008,6 +3442,20 @@ def do_bind_umount(bind_mountpoint, mount_point, umount_flag):
                    (mount_point, bind_mountpoint, errcode)
         fatal_error(message)
 
+def is_bindroot_mountpoint(mount_point, server):
+    """Whether a mount table entry is a bind root.
+
+    Both halves of the identity are required: the server must carry a
+    "bindroot-" uuid, and the mount point must be exactly
+    BIND_ROOT_DIR/<uuid>. A mount the user happened to call ".../bindroot"
+    fails the first half; a bind view of a bind root (same server, another
+    path) fails the second.
+    """
+    mount_uuid = server.split(':')[0]
+    if not mount_uuid.startswith(BIND_ROOT_PREFIX):
+        return False
+    return compare_unas_mountpoint(mount_point, BIND_ROOT_DIR + '/' + mount_uuid)
+
 def mount_bindroot(ctx, mount_uuid, is_upgrade, sessmgr_required):
     try:
         mount_point = BIND_ROOT_DIR + '/' + mount_uuid
@@ -3023,7 +3471,7 @@ def mount_bindroot(ctx, mount_uuid, is_upgrade, sessmgr_required):
         fatal_error('Mount bindroot %s failed: msg=%s' % (ctx.dns, str(e)))
 
 def get_unas_mem_limit(ctx):
-    if ctx.dns.endswith('.cpfs.aliyuncs.com') or '.oss-' in ctx.dns:
+    if ctx.dns.endswith('.cpfs.aliyuncs.com') or ctx.dns.endswith('.cpfs.com') or '.oss-' in ctx.dns:
         limit_size = sys.maxsize
     else:
         limit_size = CGROUP_BASE_MEMORY_LIMIT_SIZE
@@ -3053,13 +3501,36 @@ def add_cgroup_limit(ctx, mount_uuid, cgroup_dir=CGROUP_DIR, efc_pid=None):
             logging.info("/sys/fs/cgroup/memory mounts as read-only filesystem, skip add %s into cgroup limit" % mount_uuid)
             return
 
-        if not os.path.exists(cgroup_dir):
-            os.makedirs(cgroup_dir, exist_ok=True)
-
-        dir_path = os.path.join(cgroup_dir, mount_uuid)
+        # Try to find scope cgroup path with pattern matching
+        # Pattern: efc-daemon-{uuid}-*.scope
+        dir_path = None
+        try:
+            if os.path.exists(cgroup_dir):
+                matching_dirs = []
+                for entry in os.listdir(cgroup_dir):
+                    if entry.startswith(f'efc-daemon-{mount_uuid}-') and entry.endswith('.scope'):
+                        full_path = os.path.join(cgroup_dir, entry)
+                        if os.path.isdir(full_path):
+                            matching_dirs.append(full_path)
+                
+                if matching_dirs:
+                    # Use the most recent one (sorted by name, timestamp is in the name)
+                    matching_dirs.sort()
+                    dir_path = matching_dirs[-1]
+                    logging.info("Found scope cgroup path: %s" % dir_path)
+        except Exception as e:
+            logging.warning("Failed to find scope cgroup path: %s" % str(e))
+        
+        # Fallback to OLD_CGROUP_DIR_EFC if scope path not found
+        if not dir_path:
+            logging.warning("Scope cgroup path not found for uuid %s, fallback to legacy path" % mount_uuid)
+            if not os.path.exists(OLD_CGROUP_DIR_EFC):
+                os.makedirs(OLD_CGROUP_DIR_EFC, exist_ok=True)
+            dir_path = os.path.join(OLD_CGROUP_DIR_EFC, mount_uuid)
+            
         if not os.path.exists(dir_path):
             os.makedirs(dir_path, exist_ok=True)
-
+              
         procs_path = os.path.join(dir_path, CGROUP_PROCS_FILE)
         limit_path = os.path.join(dir_path, CGROUP_LIMIT_FILE)
         swap_ctrl_path = os.path.join(dir_path, CGROUP_SWAP_CONTROL_FILE)
@@ -3182,6 +3653,60 @@ def fuse_mount(options):
         return False
     return True
 
+# Precheck only: the vpc form is plain TCP to whatever the domain resolves to, so its
+# lookup has to work; the vsc form goes through the HPN and the VSC without using DNS
+# at all, so nothing is checked there.
+def precheck_domain(ctx):
+    net = ctx.options.get('net', 'vsc')
+    if net != 'tcp':
+        logging.info('net is %s, not tcp: skipping the dns lookup of %s', net, ctx.dns)
+        return
+
+    # The system resolver is the one the mount itself uses, so no external lookup
+    # tool is involved.
+    try:
+        addrs = socket.gethostbyname_ex(ctx.dns)[2]
+    except Exception as e:
+        fatal_error('Failed to resolve %s: %s — the vpc form needs the node to resolve '
+                    'the domain, check the dns settings of the node' % (ctx.dns, e))
+
+    print('precheck passed: %s resolves to %s' % (ctx.dns, ', '.join(sorted(set(addrs)))))
+
+# Precheck only: run the gates mount_unas would enforce, print the verdict, change
+# nothing. cpfs_efc_mount.sh reaches it through "-o precheck", so both sides
+# share one implementation.
+def precheck_unas(ctx):
+    # Kernel first: the kmod is built per kernel, so a fuse check without it is moot.
+    if not check_kernel_version_for_unas(ctx.options):
+        fatal_error('kernel not support efc, mount failed')
+    precheck_fuse(ctx)
+    precheck_domain(ctx)
+    print('precheck passed: kernel %s' % get_system_kernel_version())
+
+# Umount precheck only: say whether <mountpoint> is a bind root, then leave.
+# cpfs_efc_umount.sh asks before each umount, so the "which mounts are ours"
+# decision lives here only, next to is_bindroot_mountpoint.
+# Exit 0: not a bind root, safe to umount.
+# Exit 1: a bind root, leave it to the helper, which reclaims it once the last
+#         user mount point of the same root is gone.
+# Exit 2: nothing of <dns_name> is mounted there, nothing to do.
+def umount_precheck_unas(mountpoint, dns_name, mount_file='/proc/mounts'):
+    mounts = []
+    get_mounts_from_file(mount_file, mounts, MOUNT_TYPE_ALL)
+    for m in mounts:
+        if not compare_unas_mountpoint(m.mountpoint, mountpoint):
+            continue
+        server_parts = m.server.split(':')
+        if len(server_parts) > 1 and server_parts[1] != dns_name:
+            continue
+        if is_bindroot_mountpoint(m.mountpoint, m.server):
+            print('umount precheck: %s is a bind root, left alone' % m.mountpoint)
+            sys.exit(1)
+        print('umount precheck: %s is safe to umount' % m.mountpoint)
+        return
+    print('umount precheck: %s is not mounted by %s' % (mountpoint, dns_name))
+    sys.exit(2)
+
 def mount_unas(ctx):
     uuid_lock_name = None
     uuid_lock = None
@@ -3216,9 +3741,8 @@ def mount_unas(ctx):
 
         if 'accesspoint' in mount_options:
             mount_options['g_unas_Accesspoint'] = mount_options["accesspoint"]
-            region = get_target_region(ctx.config, ctx.fs_id)
-            if region:
-                mount_options['g_unas_SignRegion'] = region
+            if 'g_unas_SignRegion' not in mount_options:
+                mount_options['g_unas_SignRegion'] = get_target_region(ctx.config, ctx.fs_id)
 
         mount_point = ctx.mountpoint
         mount_path = ctx.dns + ":" + ctx.path
@@ -3265,9 +3789,9 @@ def mount_unas(ctx):
                         fatal_error('Bindmount %s failed: msg=%s' % (ctx.dns, str(e)))
 
                 if not mount_uuid:
-                    mount_uuid = gen_unas_uuid(False, None)
+                    mount_uuid = gen_unas_uuid(False, None, mount_options.get('accesspoint'))
                     logging.info('Try to new mount %s at %s, uuid:%s' % (mount_path, mount_point, mount_uuid))
-                    if not check_and_mount_dev_shm():
+                    if fuse_mount(mount_options) and not check_and_mount_dev_shm():
                         fatal_error('check_and_mount_dev_shm failed')
 
             uuid_lock_name = get_uuid_lock_name(mount_uuid)
@@ -3515,7 +4039,14 @@ def umount_unas(ctx):
         with lock_alinas(STATE_FILE_DIR, UNAS_MOUNT_LOCK, UNAS_MOUNT_LOCK_TIMEOOUT):
             mount_uuid = check_mountpoint_uuid(mount_point)
             if not mount_uuid:
-                fatal_error('Can not found efc mount uuid %s' % (mount_point))
+                # Idempotent umount: the mountpoint is not present in /proc/mounts,
+                # i.e. it is already unmounted. This can happen when util-linux
+                # dispatches this helper based on a stale mtab entry for a path that
+                # the kernel no longer has mounted. Treat it as success instead of
+                # failing, so callers do not loop on a phantom mountpoint.
+                logging.info('%s already not mounted, skip umount' % (mount_point))
+                print('Successful umount %s:%s (already not mounted)' % (UNAS_APP_NAME, mount_point))
+                return
             else:
                 logging.info('Try to umount %s uuid:%s' % (mount_point, mount_uuid))
             uuid_lock_name = get_uuid_lock_name(mount_uuid)
@@ -3540,6 +4071,11 @@ def parse_arguments(args=None):
 
     def usage(out=sys.stderr, exit_code=1):
         out.write('Usage: mount.alinas [--version] [-h|--help] <mp_url> <mountpoint> [-o <options>]\n')
+        out.write('An option value containing commas has to be quoted, otherwise it is split into several options.\n'
+                  'The shell strips off one layer of quotes, so an extra layer is required on the command line:\n'
+                  '    -o \'tls,vers=3,tls_ciphers="cipher_a,cipher_b"\'\n'
+                  'while a single pair of double quotes is enough in /etc/fstab:\n'
+                  '    tls,vers=3,tls_ciphers="cipher_a,cipher_b"\n')
         sys.exit(exit_code)
 
     if '-h' in args[1:] or '--help' in args[1:]:
@@ -3597,7 +4133,7 @@ def parse_arguments(args=None):
         if run_mode == 'nfs3_tcp_cpfs':
             fs_id = 'alinas-' + match.group('fs_id').split('.cpfs.')[0]
             path = match.group('path')
-            if not mp_url.endswith('.cpfs.aliyuncs.com'):
+            if not mp_url.endswith('.cpfs.aliyuncs.com') and not mp_url.endswith('.cpfs.com'):
                 fatal_error('Invalid mountpoint url: only aliyun CPFS is supported')
             if not path.startswith('/share'):
                 fatal_error('Invalid remote server path: %s: must starts with "/share"' % path)
@@ -3725,7 +4261,7 @@ def bootstrap_logging(config, log_dir=LOG_DIR):
     else:
         handler = StreamHandler()
 
-    handler.setFormatter(logging.Formatter(fmt='%(asctime)s - %(levelname)s - %(lineno)d - %(message)s'))
+    handler.setFormatter(logging.Formatter(fmt='%(asctime)s - %(levelname)s - %(process)d - %(lineno)d - %(message)s'))
 
     logger = logging.getLogger()
     logger.setLevel(level)
@@ -3748,7 +4284,7 @@ def check_unsupported_options(options):
 
 def adjust_memory_limit():
     global CGROUP_BASE_MEMORY_LIMIT_SIZE
-    memory_limit = int(os.popen("free -m | grep Mem | awk '{print $2}'").read().strip()) * CGROUP_MEMORY_LIMIT_RATIO * 1024 * 1024 / 100
+    memory_limit = int(os.popen("LC_ALL=C free -m | grep Mem | awk '{print $2}'").read().strip()) * CGROUP_MEMORY_LIMIT_RATIO * 1024 * 1024 / 100
     if CGROUP_BASE_MEMORY_LIMIT_SIZE < memory_limit:
         CGROUP_BASE_MEMORY_LIMIT_SIZE = memory_limit
 
@@ -3756,7 +4292,7 @@ def save_mountpoint(mountpoint):
     if mountpoint is None:
         return
 
-    valid_pattern = r'^(?P<fsid>[-0-9a-z]+)-[0-9a-z]+\.(?P<region>[-0-9a-z]+)\.\w+\.aliyuncs\.com'
+    valid_pattern = r'^(?P<fsid>[-0-9a-z]+)-[0-9a-z]+\.(?P<region>[-0-9a-z]+)\.(?:\w+\.aliyuncs|cpfs)\.com'
     if not re.match(valid_pattern, mountpoint):
         return
     try:
@@ -3785,6 +4321,15 @@ def main():
                 sanitize_options_for_log(options), dns_name, fs_id, path, mountpoint)
     check_unsupported_options(options)
 
+    # Umount precheck only. It has to answer before the network and credential
+    # gates below, which are mount side and would fail on a node whose mount has
+    # already gone away.
+    if UMOUNT_PRE_CHECK_KEY in options:
+        if UNAS_APP_NAME not in options:
+            fatal_error('%s only supports the %s mount mode' % (UMOUNT_PRE_CHECK_KEY, UNAS_APP_NAME))
+        umount_precheck_unas(mountpoint, dns_name)
+        return
+
     init_system = get_init_system()
     adjust_memory_limit()
 
@@ -3792,12 +4337,18 @@ def main():
 
     security_credentials = get_alinas_security_credentials(options)
 
+    ctx = MountContext(config, init_system, dns_name, fs_id, path, mountpoint, security_credentials, options)
+
+    if PRE_CHECK_KEY in options:
+        if UNAS_APP_NAME not in options:
+            fatal_error('%s only supports the %s mount mode' % (PRE_CHECK_KEY, UNAS_APP_NAME))
+        precheck_unas(ctx)
+        return
+
     # create workspace
     create_workspace()
 
     save_mountpoint(dns_name)
-
-    ctx = MountContext(config, init_system, dns_name, fs_id, path, mountpoint, security_credentials, options)
 
     if UNAS_APP_NAME in options:
         if 'umount_flag' in options:

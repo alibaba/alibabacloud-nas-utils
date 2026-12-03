@@ -8,7 +8,7 @@
 
 PACKAGE_NAME = aliyun-alinas-utils
 PACKAGE_VERSION = $(shell grep -E 'Version|Release' dist/aliyun-alinas-utils.spec | awk -F':|%' '{ print $$2 }' | tr '\n' ' ' | awk '{ print $$1 "-" $$2 }')
-BUILD_ID = $(shell git log -1 --format=%ci | awk '{print $$1$$2}' | tr -d '\-:').$(shell git rev-parse --short=6 HEAD)
+BUILD_ID = $(shell git log -1 --format=%ci | awk '{print $$1$$2}' | tr -d '\-:').$(shell git rev-parse --short=6 HEAD)$(if $(BUILD_UNIQUE_ID),.$(BUILD_UNIQUE_ID))
 SOURCE_TARBALL = $(PACKAGE_NAME).tar.gz
 SPECFILE = $(PACKAGE_NAME).spec
 BUILD_DIR = build/rpmbuild
@@ -33,8 +33,47 @@ id-gen:
 	g++ -std=c++11 -O2 src/alinas/nas_agent/identifier-generator.c -o src/alinas/nas_agent/identifier-generator
 	strip src/alinas/nas_agent/identifier-generator
 
+# ARMS agent bundle is fetched at build time instead of being committed to git.
+ARMS_AGENT_URL ?= https://arms-apm-cn-hangzhou.oss-cn-hangzhou.aliyuncs.com/aliyun-python-agent/nas-watchdog/aliyun-python-agent.tar.gz
+# Modern pip run from its wheel where system pip is too old (pip <19.3 rejects
+# manylinux2014 and compiles aiohttp from source). 21.3.1 is the last pip for
+# Python 3.6; pure Python. Served from the Aliyun mirror (byte-identical to
+# pythonhosted, sha256 pinned below, ~5x faster domestically).
+ARMS_PIP_WHEEL_URL ?= https://mirrors.aliyun.com/pypi/packages/a4/6d/6463d49a933f547439d6b5b98b46af8742cc03ae83543e4d7688c2420f8b/pip-21.3.1-py3-none-any.whl
+ARMS_PIP_WHEEL_SHA256 = deaf32dcd9ab821e359cd8330786bcd077604b5c5730c0b096eda46f95c24a2d
+
+.PHONY: arms-agent
+arms-agent:
+	rm -rf dist/arms-agent
+	mkdir -p dist/arms-agent
+	curl -fsSL --retry 3 -o dist/arms-agent.tar.gz "$(ARMS_AGENT_URL)"
+	tar -xzf dist/arms-agent.tar.gz -C dist/arms-agent
+	rm -f dist/arms-agent.tar.gz
+	# Dep wheels are NOT bundled. The per-version resolved URL manifests (urls/py<ver>.txt)
+	# are VENDORED (frozen) in scripts/arms/urls/ and copied in below, so %post fetches each
+	# dep with no online index resolution (falls back to online when a manifest is absent).
+	# Bundled modern pip in its own subdir so the SDK glob (./*.whl in %post) skips it
+	mkdir -p dist/arms-agent/pip
+	curl -fsSL --retry 3 -o dist/arms-agent/pip/pip-21.3.1-py3-none-any.whl "$(ARMS_PIP_WHEEL_URL)"
+	echo "$(ARMS_PIP_WHEEL_SHA256)  dist/arms-agent/pip/pip-21.3.1-py3-none-any.whl" | sha256sum -c -
+	# Prebuilt universal wheels for the sdist-only pkgs (crcmod/jsonpath/idna-ssl):
+	# vendored in scripts/arms/prebuilt/ (py3-none-any, pure Python, sha256-pinned) and
+	# copied here -- NOT compiled at build time, so the build needs no python3.6.
+	# Refresh them via scripts/arms/rebuild_prebuilt.sh when a version must change.
+	( cd scripts/arms/prebuilt && sha256sum -c SHA256SUMS )
+	mkdir -p dist/arms-agent/prebuilt
+	cp scripts/arms/prebuilt/*.whl dist/arms-agent/prebuilt/
+	# Per-version URL manifests are VENDORED (frozen) in scripts/arms/urls/ (sha256-pinned):
+	# the build just verifies + copies them, so it needs NO uv / python3.6 / online resolution
+	# (CI-safe -- a build env with no python>=3.8 still ships all manifests). Refresh them via
+	# scripts/arms/gen_arms_urls.sh (maintenance-only; needs uv + python3.6) when the SDK dep
+	# tree changes, then review 'git diff scripts/arms/urls' + commit.
+	( cd scripts/arms/urls && sha256sum -c SHA256SUMS )
+	mkdir -p dist/arms-agent/urls
+	cp scripts/arms/urls/*.txt dist/arms-agent/urls/
+
 .PHONY: tarball
-tarball: clean
+tarball: clean arms-agent
 	mkdir -p $(PACKAGE_NAME)
 
 	mkdir -p $(PACKAGE_NAME)/dist
@@ -47,9 +86,11 @@ tarball: clean
 	cp -p dist/cpfs/cpfs-utils.conf $(PACKAGE_NAME)/dist/cpfs
 	cp -p dist/alinas/alinas-utils.conf $(PACKAGE_NAME)/dist/alinas
 	cp -p dist/alinas/aliyun-alinas-efc-minimum-supported-kernel-versions.json $(PACKAGE_NAME)/dist/alinas
+	cp -p dist/alinas/apsara_log_conf.json $(PACKAGE_NAME)/dist/alinas
+	cp -p dist/alinas/alinas-keygen $(PACKAGE_NAME)/dist/alinas
 
 	cp -p dist/alinas-utils.crt $(PACKAGE_NAME)/dist
-
+	cp -p dist/system-efc.slice $(PACKAGE_NAME)/dist
 
 	mkdir -p $(PACKAGE_NAME)/src
 	mkdir -p $(PACKAGE_NAME)/src/cpfs
@@ -62,10 +103,15 @@ tarball: clean
 	cp -rp src/alinas/watchdog $(PACKAGE_NAME)/src/alinas
 	cp -p src/alinas/efc_process.py $(PACKAGE_NAME)/src/alinas
 	cp -p src/alinas/process_probe.py $(PACKAGE_NAME)/src/alinas
+	cp -p src/alinas/cpu_resource.py $(PACKAGE_NAME)/src/alinas
+	cp -p src/alinas/arms_bootstrap.py $(PACKAGE_NAME)/src/alinas
+	cp -p src/alinas/arms_dependency_install.sh $(PACKAGE_NAME)/src/alinas
 
 	cp -rp dist/nas_agent $(PACKAGE_NAME)/dist
 	cp -rp src/alinas/nas_agent $(PACKAGE_NAME)/src/alinas
 	rm -f $(PACKAGE_NAME)/src/alinas/nas_agent/identifier-generator.c
+
+	cp -rp dist/arms-agent $(PACKAGE_NAME)/dist
 
 	tar -czf $(SOURCE_TARBALL) $(PACKAGE_NAME)/*
 

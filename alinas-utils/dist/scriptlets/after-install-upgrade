@@ -10,6 +10,9 @@ if [ -z "$2" ]; then
         fi
     elif [ "$(cat /proc/1/comm)" = "systemd" ]; then
         set +e
+        systemctl daemon-reload
+        systemctl enable system-efc.slice
+
         ps -eww -o pid,cmd,args | grep -vw grep | grep haproxy | grep cpfs.aliyuncs.com
         if [ $? -eq 0 ]; then
             /bin/systemctl enable aliyun-cpfs-mount-watchdog.service &> /dev/null || true
@@ -23,6 +26,7 @@ else
         /sbin/restart aliyun-cpfs-mount-watchdog &> /dev/null || true
         /sbin/restart aliyun-alinas-mount-watchdog &> /dev/null || true
     elif [ "$(cat /proc/1/comm)" = "systemd" ]; then
+        systemctl daemon-reload
         if systemctl is-active --quiet aliyun-cpfs-mount-watchdog; then
             systemctl try-restart aliyun-cpfs-mount-watchdog.service &> /dev/null || true
         fi
@@ -31,3 +35,6 @@ else
         fi
     fi
 fi
+
+# 安装成功后清理tar包安装目录
+rm -rf /usr/bin/efc/aliyun-alinas-utils

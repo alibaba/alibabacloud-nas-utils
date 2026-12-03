@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 from configparser import ConfigParser
-from datetime import datetime
+from datetime import datetime, timedelta
 from mock import MagicMock, patch
 
 import watchdog
@@ -680,3 +680,41 @@ def test_remote_commands_format_error():
                 assert log['test-1'] == '1', log['test-1']
 
         traverse_logs(mocker.logs, _check)
+
+
+def test_cache_pool_command_statistics():
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../..'))
+    with open(os.path.join(root, 'dist/nas_agent/nas-agent-commands-local.json')) as stream:
+        config = json.load(stream)['commands']['cache_pool']
+    command = watchdog.Command('test-host', 'cache_pool', config)
+    assert 'support-cache-pool' in config['precondition']
+    assert '-r cache-pool -j' in config['task']
+
+    first = {
+        'schema_version': 1,
+        'enabled': True,
+        'compute_pool_quota_mb': 1024,
+        'backend_pool_quota_mb': 768,
+        'compute_pool_read_bytes_total': 4096,
+        'backend_pool_read_bytes_total': 2048,
+        'compute_pool_read_ops_total': 2,
+        'backend_pool_read_ops_total': 1,
+    }
+    second = dict(first, compute_pool_read_bytes_total=12288, backend_pool_read_bytes_total=4096,
+                  compute_pool_read_ops_total=5, backend_pool_read_ops_total=3)
+    start = datetime(2026, 11, 3, 1, 0, 0)
+    first_output = json.dumps({'cache_pool': first})
+    second_output = json.dumps({'cache_pool': second})
+
+    record = command.parse('uuid', 'fsid', 'nodeid', None, (start, first_output))
+    assert record['enabled'] is True
+    assert record['compute_pool_quota_mb'] == 1024
+    assert record['backend_pool_quota_mb'] == 768
+    assert 'compute_pool_read_throughput' not in record
+
+    record = command.parse('uuid', 'fsid', 'nodeid', (start, first_output),
+                           (start + timedelta(seconds=10), second_output))
+    assert record['compute_pool_read_throughput'] == pytest.approx(819.2)
+    assert record['backend_pool_read_throughput'] == pytest.approx(204.8)
+    assert record['compute_pool_read_qps'] == pytest.approx(0.3)
+    assert record['backend_pool_read_qps'] == pytest.approx(0.2)

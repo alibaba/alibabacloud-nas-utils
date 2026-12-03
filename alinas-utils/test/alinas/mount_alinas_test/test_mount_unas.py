@@ -252,10 +252,146 @@ def test_gen_unas_mount_cmd(mocker):
     assert mount_cmd.find('numactl') == -1
 
 
+@pytest.mark.parametrize('batch_output, expected', [
+    ('vsc_batch_enabled:true', True),
+    ('vsc_batch_enabled:false', False),
+    ('', False),
+])
+def test_precheck_fs_config_vsc_batch_enabled(mocker, batch_output, expected):
+    exists = mocker.patch('mount_alinas.os.path.exists', return_value=True)
+    precheck = mocker.patch(
+        'mount_alinas.exec_cmd_in_subprocess',
+        return_value=(0, 'lease_enabled:true\nnewarch_enabled:true\n'
+                      'kv_enabled:false\nregistered_zerocopy:true\n'
+                      'blkpt_zerocopy:false\n' + batch_output, ''))
+    options = {'protocol': 'efc', 'net': 'vsc'}
+
+    config = mount_alinas.precheck_fs_config('dns_test:/', options)
+
+    assert config == {
+        'lease_enabled': True,
+        'newarch_enabled': True,
+        'kv_enabled': False,
+        'registered_zerocopy': True,
+        'blkpt_zerocopy': False,
+        'vsc_batch_enabled': expected,
+    }
+    exists.assert_called_once_with(mount_alinas.CMDUTIL_BIN_PATH)
+    precheck.assert_called_once()
+    assert '--cmdline_command=precheckconfig' in precheck.call_args[0][0]
+
+
+@pytest.mark.parametrize('batch_output, backend_enabled', [
+    ('vsc_batch_enabled:true', True),
+    ('vsc_batch_enabled:false', False),
+    ('', False),
+])
+@pytest.mark.parametrize('user_value', [None, 'true', 'false'])
+def test_precheck_unas_flag_vsc_batch_enabled(
+        mocker, batch_output, backend_enabled, user_value):
+    mocker.patch('mount_alinas.os.path.exists', return_value=True)
+    precheck = mocker.patch(
+        'mount_alinas.exec_cmd_in_subprocess',
+        return_value=(0, 'lease_enabled:true\nnewarch_enabled:true\n'
+                      'kv_enabled:true\n' + batch_output, ''))
+    options = {'protocol': 'efc', 'net': 'vsc'}
+    if user_value is not None:
+        options['g_efc_EnableVscBatch'] = user_value
+
+    config = mount_alinas.precheck_unas_flag('cpfs', 'dns_test:/', options)
+
+    expected = user_value if user_value is not None else (
+        'true' if backend_enabled else 'false')
+    assert config['vsc_batch_enabled'] is backend_enabled
+    assert options['g_efc_EnableVscBatch'] == expected
+    assert options['g_lease_Enable'] == 'true'
+    assert options['g_newarch_Enable'] == 'true'
+    assert options['g_kvc_Enable'] == 'true'
+    precheck.assert_called_once()
+
+
+@pytest.mark.parametrize('fs_type', ['cpfs', 'nas'])
+@pytest.mark.parametrize('net', ['tcp', ''])
+def test_precheck_unas_flag_non_vsc_no_batch(mocker, fs_type, net):
+    mocker.patch('mount_alinas.os.path.exists', return_value=True)
+    precheck = mocker.patch(
+        'mount_alinas.exec_cmd_in_subprocess',
+        return_value=(0, 'vsc_batch_enabled:true', ''))
+    options = {'protocol': 'efc', 'net': net}
+
+    config = mount_alinas.precheck_unas_flag(fs_type, 'dns_test:/', options)
+
+    assert 'g_efc_EnableVscBatch' not in options
+    if fs_type == 'cpfs':
+        assert config['vsc_batch_enabled'] is True
+        precheck.assert_called_once()
+    else:
+        assert config == {}
+        precheck.assert_not_called()
+
+
+@pytest.mark.parametrize('user_value', [None, 'true', 'false'])
+def test_precheck_unas_flag_flagchecknone(mocker, user_value):
+    precheck = mocker.patch('mount_alinas.precheck_fs_config')
+    subprocess = mocker.patch('mount_alinas.exec_cmd_in_subprocess')
+    exists = mocker.patch('mount_alinas.os.path.exists')
+    options = {'protocol': 'efc', 'net': 'vsc', 'flagcheck': 'none'}
+    if user_value is not None:
+        options['g_efc_EnableVscBatch'] = user_value
+    original_options = options.copy()
+
+    assert mount_alinas.precheck_unas_flag('cpfs', 'dns_test:/', options) == {}
+
+    assert options == original_options
+    precheck.assert_not_called()
+    subprocess.assert_not_called()
+    exists.assert_not_called()
+
+
+@pytest.mark.parametrize('batch_output, user_value, expected', [
+    ('vsc_batch_enabled:true', None, 'true'),
+    ('vsc_batch_enabled:false', None, 'false'),
+    ('', None, 'false'),
+    ('vsc_batch_enabled:false', 'true', 'true'),
+    ('vsc_batch_enabled:true', 'false', 'false'),
+])
+def test_gen_unas_mount_cmd_vsc_batch_enabled(
+        mocker, batch_output, user_value, expected):
+    exists = mocker.patch('mount_alinas.os.path.exists', return_value=True)
+    precheck = mocker.patch(
+        'mount_alinas.exec_cmd_in_subprocess',
+        return_value=(0, batch_output, ''))
+    mocker.patch('mount_alinas.get_node_id', return_value='node_id_test')
+    mocker.patch('mount_alinas.socket.gethostname', return_value='host_test')
+    mocker.patch('mount_alinas.shutil.which', return_value=None)
+    options = {'fstype': 'cpfs', 'protocol': 'efc', 'net': 'vsc'}
+    if user_value is not None:
+        options['g_efc_EnableVscBatch'] = user_value
+
+    mount_cmd = mount_alinas.gen_unas_mount_cmd(
+        'mount_uuid_test', 'mount_point_test', 'dns_test:/', options,
+        'log_path_test', 'vsc_log_path_test')
+
+    tokens = mount_cmd.split()
+    flag = '--efc_EnableVscBatch=%s' % expected
+    assert tokens.count(flag) == 1
+    assert options['g_efc_EnableVscBatch'] == expected
+    mount_options = [tokens[i + 1] for i, token in enumerate(tokens) if token == '-o']
+    assert mount_options
+    assert all('efc_EnableVscBatch' not in value for value in mount_options)
+    assert '--vsc_log_conf_path=vsc_log_path_test' in tokens
+    exists.assert_called_once_with(mount_alinas.CMDUTIL_BIN_PATH)
+    precheck.assert_called_once()
+    assert '--cmdline_command=precheckconfig' in precheck.call_args[0][0]
+    assert '--cmdline_net_type=vsc' in precheck.call_args[0][0]
+
+
 def test_wait_mount_completed(mocker):
     mount_uuid = "mount_uuid_test"
     mount_path = 'dns_test:/'
-    mocker.patch('mount_alinas.check_fuse_protocol', return_value=True)
+    ctx = mount_alinas.MountContext(
+        None, 'init_system', 'dns_test', 'fs_id', '/', '/mnt', None,
+        {'g_nonfuse_Enable': 'true'})
     clock = {'now': 0.0}
     mocker.patch(
         'mount_alinas.time.monotonic', side_effect=lambda: clock['now'])
@@ -271,7 +407,7 @@ def test_wait_mount_completed(mocker):
 
     # A persistently dead process is rejected after the startup grace period.
     succ = mount_alinas.wait_mount_completed(
-        mount_uuid, mount_path, timeout=0.2)
+        ctx, mount_uuid, mount_path, timeout=0.2)
     assert succ == False
     assert probe.call_count > 1
 
@@ -279,16 +415,18 @@ def test_wait_mount_completed(mocker):
     clock['now'] = 0.0
     local_proc_mounts = mount_alinas.Mount('mount_uuid_test:dns_test:/', '/mnt', 'type', '', '', '')
     gmock.return_value = [local_proc_mounts]
-    succ = mount_alinas.wait_mount_completed(mount_uuid, mount_path)
+    succ = mount_alinas.wait_mount_completed(ctx, mount_uuid, mount_path)
     assert succ == True
 
 
 def test_wait_mount_completed_tolerates_lock_startup_race(mocker):
     mount_uuid = 'mount_uuid_test'
     mount_path = 'dns_test:/'
+    ctx = mount_alinas.MountContext(
+        None, 'init_system', 'dns_test', 'fs_id', '/', '/mnt', None,
+        {'g_nonfuse_Enable': 'true'})
     mounted = mount_alinas.Mount(
         'mount_uuid_test:dns_test:/', '/mnt', 'type', '', '', '')
-    mocker.patch('mount_alinas.check_fuse_protocol', return_value=True)
     mocker.patch(
         'mount_alinas.get_current_unas_mounts', side_effect=[[], [mounted]])
     mocker.patch(
@@ -302,12 +440,15 @@ def test_wait_mount_completed_tolerates_lock_startup_race(mocker):
         side_effect=lambda seconds: clock.update(now=clock['now'] + seconds))
 
     assert mount_alinas.wait_mount_completed(
-        mount_uuid, mount_path, timeout=3) is True
+        ctx, mount_uuid, mount_path, timeout=3) is True
     sleep.assert_called_once()
 
 
 def test_wait_mount_completed_stops_if_observed_owner_dies(mocker):
     mount_uuid = 'mount_uuid_test'
+    ctx = mount_alinas.MountContext(
+        None, 'init_system', 'dns_test', 'fs_id', '/', '/mnt', None,
+        {'g_nonfuse_Enable': 'true'})
     mocker.patch('mount_alinas.get_current_unas_mounts', return_value=[])
     mocker.patch(
         'mount_alinas.efc_process.probe_efc',
@@ -323,7 +464,7 @@ def test_wait_mount_completed_stops_if_observed_owner_dies(mocker):
         side_effect=lambda seconds: clock.update(now=clock['now'] + seconds))
 
     assert mount_alinas.wait_mount_completed(
-        mount_uuid, 'dns_test:/', timeout=120) is False
+        ctx, mount_uuid, 'dns_test:/', timeout=120) is False
     assert clock['now'] == pytest.approx(0.1)
 
 
@@ -398,6 +539,25 @@ def test_mount_unas(mocker, tmpdir):
     mount_alinas.mount_unas(ctx)
 
     assert len(tmpdir.listdir()) == 4
+
+@pytest.mark.parametrize('options, checked', [
+    ({}, True),
+    ({'g_nonfuse_Enable': 'true'}, False),
+])
+def test_mount_unas_checks_dev_shm_only_for_fuse(mocker, tmpdir, options, checked):
+    setup_mocks(mocker, tmpdir)
+    _mock_popen(mocker)
+    mocker.patch('mount_alinas.execute', return_value=0)
+    mocker.patch('mount_alinas.check_unas_mount_exist', return_value='')
+    mocker.patch('mount_alinas.add_cgroup_limit')
+    fatal = _mock_fatal_error(mocker)
+    shm = mocker.patch('mount_alinas.check_and_mount_dev_shm', return_value=True)
+
+    ctx = mount_alinas.MountContext(None, 'init_system', 'dns_name', 'fs_id', 'path', 'mountpoint', None, dict(options))
+    mount_alinas.mount_unas(ctx)
+
+    assert shm.called == checked
+    fatal.assert_not_called()
 
 def test_mount_umount_unas_with_monitor(mocker, tmpdir):
     _, mount_cmd = setup_mocks(mocker, tmpdir)
@@ -482,6 +642,8 @@ def test_run_mount_upgrade_waits_for_new_lock_owner(mocker):
         return_value={'mountcmd': 'mount-cmd'})
     mocker.patch('mount_alinas.get_unas_internal_info', return_value='info')
     mocker.patch('mount_alinas.create_unas_mount_dir')
+    mocker.patch('mount_alinas.sync_global_apsara_log_conf')
+    mocker.patch('mount_alinas.add_slice', return_value='mount-cmd')
     mocker.patch('mount_alinas.execute', return_value=0)
     mocker.patch(
         'mount_alinas.efc_process.probe_efc', return_value=old_owner)
@@ -500,7 +662,7 @@ def test_run_mount_upgrade_waits_for_new_lock_owner(mocker):
 
     assert readiness.call_args[1]['previous_probe'] is old_owner
     assert readiness.call_args[1]['timeout'] <= mount_alinas.UNAS_MOUNT_TIMEOUT
-    assert mounted.call_args[0][2] <= mount_alinas.UNAS_MOUNT_TIMEOUT
+    assert mounted.call_args[0][3] <= mount_alinas.UNAS_MOUNT_TIMEOUT
     add_cgroup.assert_called_once_with(ctx, 'uuid', efc_pid=101)
 
 
@@ -517,6 +679,8 @@ def test_run_mount_upgrade_rejects_unchanged_lock_owner(mocker):
         return_value={'mountcmd': 'mount-cmd'})
     mocker.patch('mount_alinas.get_unas_internal_info', return_value='info')
     mocker.patch('mount_alinas.create_unas_mount_dir')
+    mocker.patch('mount_alinas.sync_global_apsara_log_conf')
+    mocker.patch('mount_alinas.add_slice', return_value='mount-cmd')
     mocker.patch('mount_alinas.execute', return_value=0)
     mocker.patch(
         'mount_alinas.efc_process.probe_efc', return_value=old_owner)
@@ -600,16 +764,16 @@ def test_mount_umount_unas_bind(mocker, tmpdir):
     ctx = mount_alinas.MountContext(None, 'init_system', 'dns_name', 'fs_id', '/path', '/mnt1', None, {'trybind':'yes'})
     mocker.patch('mount_alinas.gen_unas_uuid', return_value=mount_uuid)
     mount_alinas.mount_unas(ctx)
-    succ = mount_alinas.wait_mount_completed(mount_uuid, 'dns_name:/')
+    succ = mount_alinas.wait_mount_completed(ctx, mount_uuid, 'dns_name:/')
     assert succ == True
-    succ = mount_alinas.wait_mount_completed(mount_uuid, 'dns_name:/path')
+    succ = mount_alinas.wait_mount_completed(ctx, mount_uuid, 'dns_name:/path')
     assert succ == True
     assert len(mock_mount_unas.read_proc_mounts()) == 2
 
     ctx = mount_alinas.MountContext(None, 'init_system', 'dns_name', 'fs_id', '/path/xx', '/mnt2', None, {'trybind':'yes'})
     mocker.patch('mount_alinas.gen_unas_uuid', return_value=mount_uuid)
     mount_alinas.mount_unas(ctx)
-    succ = mount_alinas.wait_mount_completed(mount_uuid, 'dns_name:/path/xx')
+    succ = mount_alinas.wait_mount_completed(ctx, mount_uuid, 'dns_name:/path/xx')
     assert succ == True
     assert len(mock_mount_unas.read_proc_mounts()) == 3
 
