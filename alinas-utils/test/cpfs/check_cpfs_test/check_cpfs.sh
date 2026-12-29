@@ -147,7 +147,7 @@ else
      echo "new_ip[$new_primary] == old_ip[$old_primary], no need to change"
   else
      echo -e "随机更改cpfs内网ip"
-     echo -e "\nruning the commond:"
+     echo -e "\nrunning the command:"
      cmd="cpfsu switch_server manual --domain $domain --old_primary_server $old_primary --old_backup_server $old_backup --new_primary_server $new_primary --new_backup_server $old_primary"
      echo $cmd
      $cmd

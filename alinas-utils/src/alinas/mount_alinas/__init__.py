@@ -1816,7 +1816,7 @@ def fix_nfs_vers_compatibility(options):
     vers = options['vers']
 
     if vers not in ['3', '4.0']:
-        fatal_error('Internal error: vers shoud be 3 or 4.0')
+        fatal_error('Internal error: vers should be 3 or 4.0')
 
     if vers != '3':
         del options['vers']

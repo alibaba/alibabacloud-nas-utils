@@ -838,14 +838,14 @@ def test_check_kernel_version(mocker, tmpdir):
     ctx.options.clear()
     ctx.options['auto_fallback_nfs'] = True
     mount_unas_mock.reset_mock()
-    # fallback beacuse system unsupported
+    # fallback because system unsupported
     mocker.patch('mount_alinas.get_system_release_version', return_value = 'UNKNOWN_SYSTEM')
     mocker.patch('platform.release', return_value = '4.19.91-22.al8.x86_64')
     mount_alinas.mount_unas(ctx)
     mount_nfs_mock.assert_called_once()
     mount_unas_mock.assert_not_called()
 
-    # fallback beacuse version unsupported
+    # fallback because version unsupported
     mount_nfs_mock.reset_mock()
     mocker.patch('mount_alinas.get_system_release_version', return_value = 'Alibaba Cloud Linux xxx')
     mocker.patch('platform.release', return_value = '4.19.81-99.al8.x86_64')
@@ -853,7 +853,7 @@ def test_check_kernel_version(mocker, tmpdir):
     mount_nfs_mock.assert_called_once()
     mount_unas_mock.assert_not_called()
 
-    # fallback beacuse parse kernel fail
+    # fallback because parse kernel fail
     mount_nfs_mock.reset_mock()
     mocker.patch('platform.release', return_value = 'bad-release-version')
     mount_alinas.mount_unas(ctx)
