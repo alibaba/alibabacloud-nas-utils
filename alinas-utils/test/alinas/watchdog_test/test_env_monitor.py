@@ -563,7 +563,7 @@ def test_command_hang():
                     exe_time += 1
 
             traverse_logs(mocker.logs, _check)
-            # ensure other task are execut normally
+            # ensure other tasks are executed normally
             assert exe_time > 4 * 8
 
 

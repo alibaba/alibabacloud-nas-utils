@@ -645,7 +645,7 @@ def get_current_unas_mounts(mount_type, mount_file='/proc/mounts'):
         get_current_unas_mounts_from_nonfuse(mount_type, mounts)
         get_current_unas_mounts_from_virtfuse(mount_type, mounts)
 
-        # should handle the "upper" mounts fisrt
+        # should handle the "upper" mounts first
         # which is listed under the bottom of /proc/mounts
         mounts.reverse()
 
@@ -1832,7 +1832,7 @@ def _get_numa_node_from_state_files(state_file_dir=STATE_FILE_DIR):
 
 
 def check_pexporter_state():
-    # start exporter for Promethues
+    # start exporter for Prometheus
     try:
         # still alive
         if process_probe.find_processes_by_exe((PEXPORTER_BIN_PATH,)):
@@ -2929,7 +2929,7 @@ def check_nfs_mounts(config, watchdog, unmount_grace_period_sec, state_file_dir=
 def clean_shm_files(mount_uuid, mount_point, watchdog, shm_dir='/dev/shm', state_file_dir=STATE_FILE_DIR):
     shm_key = mount_uuid
 
-    # gurantee nobody use these shmfiles
+    # guarantee nobody uses these shmfiles
     # for different mounts, shm file will not be shared (except upgrade and failover)
     shm_files = [
                 'volume_%s' % shm_key,

@@ -1045,7 +1045,7 @@ def should_reuse_proxy(nas_dns, mount_port, unmount_grace_period_sec_cfg, is_ssl
         logging.info('Failed to reuse proxy for [%s] because it is terminating.', nas_dns)
         ha_proxy_terminating = True
     if not os.path.exists(state['config_file']):
-        logging.info('Config path [%s] exists in state file, but not exist in file system.', state['config_file'])
+        logging.info('Config path [%s] exists in state file, but does not exist in file system.', state['config_file'])
         # 此处返回 False 会走全新 bootstrap 并覆盖 state。旧 state 引用的活代理可能仍在服务
         # 既有挂载（haproxy 已将 config 加载进内存，文件删除不影响运行中的进程）：
         # mount 侧不得杀它——孤儿只浪费资源，kill 会中断在跑 IO；回收归 watchdog 职责
@@ -1069,7 +1069,7 @@ def fix_nfs_vers_compatibility(options):
     vers = options['vers']
 
     if vers not in ['3', '4.1']:
-        fatal_error('Internal error: vers shoud be 3 or 4.1')
+        fatal_error('Internal error: vers should be 3 or 4.1')
 
     if vers == '4.1':
         del options['vers']
